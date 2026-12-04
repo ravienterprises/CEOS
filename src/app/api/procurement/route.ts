@@ -1,7 +1,13 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
-import { getSessionUser, getActiveCompanyId } from "@/lib/auth";
-import { addDaysToDateStr, computeCountdownDays } from "@/lib/domain";
+import {
+  getSessionUser,
+  getActiveCompanyId,
+  requireRole,
+  PROCUREMENT_ROLES,
+  MANAGEMENT_ROLES,
+} from "@/lib/auth";
+import { addDaysToDateStr, computeCountdownDays, nextSequenceNumber } from "@/lib/domain";
 import { createAuditLog } from "@/lib/audit";
 
 export async function GET() {
@@ -80,12 +86,18 @@ export async function POST(req: NextRequest) {
   const user = await getSessionUser();
   if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
+  const denied = requireRole(user, PROCUREMENT_ROLES, "manage procurement and inventory");
+  if (denied) return denied;
+
   const companyId = await getActiveCompanyId(user);
   const body = await req.json();
   const { action } = body;
 
   try {
     if (action === "CREATE_PRODUCT") {
+      const mgmtDenied = requireRole(user, MANAGEMENT_ROLES, "create inventory SKUs");
+      if (mgmtDenied) return mgmtDenied;
+
       const created = await prisma.product.create({
         data: {
           companyId,
@@ -111,6 +123,14 @@ export async function POST(req: NextRequest) {
     if (action === "CREATE_PURCHASE_BILL") {
       const items: Array<{ productId?: string; name: string; qty: number; rate: number; amount: number }> =
         body.items || [];
+      if (items.length === 0) {
+        return NextResponse.json({ error: "Purchase bill requires at least one item" }, { status: 400 });
+      }
+      const vendor = await prisma.vendor.findUnique({ where: { id: body.vendorId } });
+      if (!vendor || vendor.companyId !== companyId) {
+        return NextResponse.json({ error: "Vendor not found in active company" }, { status: 404 });
+      }
+
       const taxableAmount = items.reduce((s, it) => s + Number(it.amount || it.qty * it.rate), 0);
       const gstRate = Number(body.gstRate ?? 18);
       const gstAmount = Number(((taxableAmount * gstRate) / 100).toFixed(2));
@@ -118,67 +138,70 @@ export async function POST(req: NextRequest) {
       const billDate = body.billDate || new Date().toISOString().slice(0, 10);
       const dueDate = addDaysToDateStr(billDate, 45);
 
-      const vendor = await prisma.vendor.findUnique({ where: { id: body.vendorId } });
+      const bill = await prisma.$transaction(async (tx) => {
+        const createdBill = await tx.purchaseBill.create({
+          data: {
+            companyId,
+            vendorId: body.vendorId,
+            billNo: body.billNo,
+            billDate,
+            dueDate,
+            category: body.category || "REPAIR_SPARES",
+            itemsJson: JSON.stringify(items),
+            taxableAmount,
+            gstAmount,
+            totalAmount,
+            approvalStatus: "PENDING_ADMIN",
+            reconcileStatus: "UNPAID",
+            createdById: user.id,
+          },
+        });
 
-      const bill = await prisma.purchaseBill.create({
-        data: {
-          companyId,
-          vendorId: body.vendorId,
-          billNo: body.billNo,
-          billDate,
-          dueDate,
-          category: body.category || "REPAIR_SPARES",
-          itemsJson: JSON.stringify(items),
-          taxableAmount,
-          gstAmount,
-          totalAmount,
-          approvalStatus: "PENDING_ADMIN",
-          reconcileStatus: "UNPAID",
-          createdById: user.id,
-        },
-      });
-
-      // Inward stock movements
-      for (const it of items) {
-        if (it.productId && Number(it.qty) > 0) {
-          await prisma.product.update({
-            where: { id: it.productId },
-            data: {
-              currentStock: { increment: Number(it.qty) },
-              avgCost: Number(it.rate || 0),
-            },
-          });
-          await prisma.stockMovement.create({
-            data: {
-              companyId,
-              productId: it.productId,
-              purchaseBillId: bill.id,
-              date: billDate,
-              direction: "INWARD",
-              qty: Number(it.qty),
-              unitCost: Number(it.rate || 0),
-              remarks: `Purchase Bill ${bill.billNo}`,
-              createdById: user.id,
-            },
-          });
+        for (const it of items) {
+          if (it.productId && Number(it.qty) > 0) {
+            const prod = await tx.product.findUnique({ where: { id: it.productId } });
+            if (!prod || prod.companyId !== companyId) {
+              throw new Error("Linked inventory product not found in active company.");
+            }
+            await tx.product.update({
+              where: { id: prod.id },
+              data: {
+                currentStock: { increment: Number(it.qty) },
+                avgCost: Number(it.rate || 0),
+              },
+            });
+            await tx.stockMovement.create({
+              data: {
+                companyId,
+                productId: prod.id,
+                purchaseBillId: createdBill.id,
+                date: billDate,
+                direction: "INWARD",
+                qty: Number(it.qty),
+                unitCost: Number(it.rate || 0),
+                remarks: `Purchase Bill ${createdBill.billNo}`,
+                createdById: user.id,
+              },
+            });
+          }
         }
-      }
 
-      // Create Admin Approval-Gated Payable Request
-      await prisma.payableRequest.create({
-        data: {
-          companyId,
-          payableType: "MATERIAL_PURCHASE",
-          referenceId: bill.id,
-          referenceNo: bill.billNo,
-          partyName: vendor?.name || "Vendor",
-          amount: totalAmount,
-          dueDate,
-          description: `Material Purchase (${bill.category}) - 45 day payment cycle`,
-          approvalStatus: "PENDING_ADMIN",
-          paymentStatus: "LOCKED_UNTIL_APPROVED",
-          createdById: user.id,
-        },
+        await tx.payableRequest.create({
+          data: {
+            companyId,
+            payableType: "MATERIAL_PURCHASE",
+            referenceId: createdBill.id,
+            referenceNo: createdBill.billNo,
+            partyName: vendor.name,
+            amount: totalAmount,
+            dueDate,
+            description: `Material Purchase (${createdBill.category}) - 45 day payment cycle`,
+            approvalStatus: "PENDING_ADMIN",
+            paymentStatus: "LOCKED_UNTIL_APPROVED",
+            createdById: user.id,
+          },
+        });
+        return createdBill;
       });
 
       await createAuditLog({
@@ -194,86 +217,109 @@ export async function POST(req: NextRequest) {
 
     if (action === "CREATE_DELIVERY_CHALLAN") {
       const company = await prisma.company.findUnique({ where: { id: companyId } });
-      const count = await prisma.deliveryChallan.count({ where: { companyId } });
-      const dcNo = body.dcNo || `${company?.dcPrefix || "CE/DC/26-27/"}${String(count + 1).padStart(3, "0")}`;
+      const existingDcs = await prisma.deliveryChallan.findMany({
+        where: { companyId },
+        select: { dcNo: true },
+      });
+      const dcNo =
+        body.dcNo ||
+        nextSequenceNumber(
+          company?.dcPrefix || "CE/DC/26-27/",
+          existingDcs.map((d: { dcNo: string }) => d.dcNo)
+        );
       const items: Array<{ productId?: string; name: string; qty: number; unit: string }> =
         body.items || [];
       const machineIds: string[] = body.machineIds || [];
       const date = body.date || new Date().toISOString().slice(0, 10);
-
-      const dc = await prisma.deliveryChallan.create({
-        data: {
-          companyId,
-          dcNo,
-          date,
-          siteId: body.siteId || null,
-          vendorId: body.vendorId || null,
-          direction: body.direction || "OUTWARD_TO_SITE",
-          itemsJson: JSON.stringify(items),
-          machineIdsJson: JSON.stringify(machineIds),
-          operatorId: body.operatorId || null,
-          remarks: body.remarks || null,
-          status: "DELIVERED",
-          createdById: user.id,
-        },
-      });
-
       const isOutward = body.direction === "OUTWARD_TO_SITE" || body.direction === "FOR_REPAIR";
-      for (const it of items) {
-        if (it.productId && Number(it.qty) > 0) {
-          await prisma.product.update({
-            where: { id: it.productId },
+
+      const dc = await prisma.$transaction(async (tx) => {
+        const createdDc = await tx.deliveryChallan.create({
+          data: {
+            companyId,
+            dcNo,
+            date,
+            siteId: body.siteId || null,
+            vendorId: body.vendorId || null,
+            direction: body.direction || "OUTWARD_TO_SITE",
+            itemsJson: JSON.stringify(items),
+            machineIdsJson: JSON.stringify(machineIds),
+            operatorId: body.operatorId || null,
+            remarks: body.remarks || null,
+            status: "DELIVERED",
+            createdById: user.id,
+          },
+        });
+
+        for (const it of items) {
+          if (it.productId && Number(it.qty) > 0) {
+            const prod = await tx.product.findUnique({ where: { id: it.productId } });
+            if (!prod || prod.companyId !== companyId) {
+              throw new Error("Product not found in active company.");
+            }
+            const qtyNum = Number(it.qty);
+            if (isOutward && prod.currentStock < qtyNum) {
+              throw new Error(
+                `Insufficient stock for ${prod.name}: available ${prod.currentStock} ${prod.unit}, requested ${qtyNum}.`
+              );
+            }
+            await tx.product.update({
+              where: { id: prod.id },
+              data: {
+                currentStock: isOutward ? { decrement: qtyNum } : { increment: qtyNum },
+              },
+            });
+            await tx.stockMovement.create({
+              data: {
+                companyId,
+                productId: prod.id,
+                siteId: body.siteId || null,
+                challanId: createdDc.id,
+                date,
+                direction: isOutward ? "OUTWARD" : "INWARD",
+                qty: qtyNum,
+                remarks: `Delivery Challan ${createdDc.dcNo}`,
+                createdById: user.id,
+              },
+            });
+          }
+        }
+
+        for (const mId of machineIds) {
+          const machine = await tx.machine.findUnique({ where: { id: mId } });
+          if (!machine || machine.companyId !== companyId) {
+            throw new Error("Machine not found in active company.");
+          }
+          const nextStatus =
+            body.direction === "RETURN_TO_OFFICE"
+              ? "OFFICE"
+              : body.direction === "FOR_REPAIR"
+              ? "REPAIRING"
+              : "AT_SITE";
+          await tx.machine.update({
+            where: { id: machine.id },
             data: {
-              currentStock: isOutward
-                ? { decrement: Number(it.qty) }
-                : { increment: Number(it.qty) },
+              currentStatus: nextStatus,
+              currentSiteId: nextStatus === "AT_SITE" ? body.siteId || null : null,
             },
           });
-          await prisma.stockMovement.create({
+          await tx.machineFleetLog.create({
             data: {
               companyId,
-              productId: it.productId,
-              siteId: body.siteId || null,
-              challanId: dc.id,
+              machineId: machine.id,
               date,
-              direction: isOutward ? "OUTWARD" : "INWARD",
-              qty: Number(it.qty),
-              remarks: `Delivery Challan ${dc.dcNo}`,
+              logisticsAction: body.direction,
+              fromLocation: body.direction === "RETURN_TO_OFFICE" ? "Site" : "Office Store",
+              toLocation: body.direction === "RETURN_TO_OFFICE" ? "Office Store" : "Site",
+              operatorId: body.operatorId || null,
+              challanId: createdDc.id,
+              remarks: body.remarks || null,
               createdById: user.id,
             },
           });
         }
-      }
-
-      for (const mId of machineIds) {
-        const nextStatus =
-          body.direction === "RETURN_TO_OFFICE"
-            ? "OFFICE"
-            : body.direction === "FOR_REPAIR"
-            ? "REPAIRING"
-            : "AT_SITE";
-        await prisma.machine.update({
-          where: { id: mId },
-          data: {
-            currentStatus: nextStatus,
-            currentSiteId: nextStatus === "AT_SITE" ? body.siteId || null : null,
-          },
-        });
-        await prisma.machineFleetLog.create({
-          data: {
-            companyId,
-            machineId: mId,
-            date,
-            logisticsAction: body.direction,
-            fromLocation: body.direction === "RETURN_TO_OFFICE" ? "Site" : "Office Store",
-            toLocation: body.direction === "RETURN_TO_OFFICE" ? "Office Store" : "Site",
-            operatorId: body.operatorId || null,
-            challanId: dc.id,
-            remarks: body.remarks || null,
-            createdById: user.id,
-          },
-        });
-      }
+        return createdDc;
+      });
 
       await createAuditLog({
         entityType: "DELIVERY_CHALLAN",
@@ -287,6 +333,11 @@ export async function POST(req: NextRequest) {
     }
 
     if (action === "LOG_MACHINE_FLEET") {
+      const machine = await prisma.machine.findUnique({ where: { id: body.machineId } });
+      if (!machine || machine.companyId !== companyId) {
+        return NextResponse.json({ error: "Machine not found in active company" }, { status: 404 });
+      }
+
       const nextStatus =
         body.logisticsAction === "RETURN_TO_OFFICE" || body.logisticsAction === "REPAIR_TO_OFFICE"
           ? "OFFICE"
@@ -294,31 +345,38 @@ export async function POST(req: NextRequest) {
           ? "REPAIRING"
           : "AT_SITE";
 
-      await prisma.machine.update({
-        where: { id: body.machineId },
-        data: {
-          currentStatus: nextStatus,
-          currentSiteId: body.siteId || null,
-        },
-      });
+      const log = await prisma.$transaction(async (tx) => {
+        await tx.machine.update({
+          where: { id: machine.id },
+          data: {
+            currentStatus: nextStatus,
+            currentSiteId: body.siteId || null,
+          },
+        });
 
-      const log = await prisma.machineFleetLog.create({
-        data: {
-          companyId,
-          machineId: body.machineId,
-          date: body.date || new Date().toISOString().slice(0, 10),
-          logisticsAction: body.logisticsAction,
-          fromLocation: body.fromLocation || "",
-          toLocation: body.toLocation || "",
-          operatorId: body.operatorId || null,
-          remarks: body.remarks || null,
-          createdById: user.id,
-        },
+        return tx.machineFleetLog.create({
+          data: {
+            companyId,
+            machineId: machine.id,
+            date: body.date || new Date().toISOString().slice(0, 10),
+            logisticsAction: body.logisticsAction,
+            fromLocation: body.fromLocation || "",
+            toLocation: body.toLocation || "",
+            operatorId: body.operatorId || null,
+            remarks: body.remarks || null,
+            createdById: user.id,
+          },
+        });
       });
       return NextResponse.json({ record: log });
     }
 
     if (action === "CREATE_REPAIR") {
+      const machine = await prisma.machine.findUnique({ where: { id: body.machineId } });
+      if (!machine || machine.companyId !== companyId) {
+        return NextResponse.json({ error: "Machine not found in active company" }, { status: 404 });
+      }
+
       const spareParts: Array<{ productId?: string; name: string; qty: number; unitCost: number; amount: number }> =
         body.spareParts || [];
       const sparesCost = spareParts.reduce((s, p) => s + Number(p.amount || p.qty * p.unitCost), 0);
@@ -326,44 +384,57 @@ export async function POST(req: NextRequest) {
       const totalRepairCost = Number((sparesCost + laborCharge).toFixed(2));
       const date = body.date || new Date().toISOString().slice(0, 10);
 
-      const repair = await prisma.repairingUtilization.create({
-        data: {
-          companyId,
-          machineId: body.machineId,
-          siteId: body.siteId || null,
-          date,
-          issueDescription: body.issueDescription,
-          vendorOrInternal: body.vendorOrInternal || "INTERNAL",
-          sparePartsJson: JSON.stringify(spareParts),
-          sparesCost,
-          laborCharge,
-          totalRepairCost,
-          loggedById: user.id,
-        },
-      });
+      const repair = await prisma.$transaction(async (tx) => {
+        const createdRepair = await tx.repairingUtilization.create({
+          data: {
+            companyId,
+            machineId: machine.id,
+            siteId: body.siteId || null,
+            date,
+            issueDescription: body.issueDescription,
+            vendorOrInternal: body.vendorOrInternal || "INTERNAL",
+            sparePartsJson: JSON.stringify(spareParts),
+            sparesCost,
+            laborCharge,
+            totalRepairCost,
+            loggedById: user.id,
+          },
+        });
 
-      for (const sp of spareParts) {
-        if (sp.productId && Number(sp.qty) > 0) {
-          await prisma.product.update({
-            where: { id: sp.productId },
-            data: { currentStock: { decrement: Number(sp.qty) } },
-          });
-          await prisma.stockMovement.create({
-            data: {
-              companyId,
-              productId: sp.productId,
-              machineId: body.machineId,
-              repairId: repair.id,
-              date,
-              direction: "OUTWARD",
-              qty: Number(sp.qty),
-              unitCost: Number(sp.unitCost || 0),
-              remarks: `Repairing utilization: ${body.issueDescription}`,
-              createdById: user.id,
-            },
-          });
+        for (const sp of spareParts) {
+          if (sp.productId && Number(sp.qty) > 0) {
+            const prod = await tx.product.findUnique({ where: { id: sp.productId } });
+            if (!prod || prod.companyId !== companyId) {
+              throw new Error("Spare part product not found in active company.");
+            }
+            const qtyNum = Number(sp.qty);
+            if (prod.currentStock < qtyNum) {
+              throw new Error(
+                `Insufficient spare stock for ${prod.name}: available ${prod.currentStock}, requested ${qtyNum}.`
+              );
+            }
+            await tx.product.update({
+              where: { id: prod.id },
+              data: { currentStock: { decrement: qtyNum } },
+            });
+            await tx.stockMovement.create({
+              data: {
+                companyId,
+                productId: prod.id,
+                machineId: machine.id,
+                repairId: createdRepair.id,
+                date,
+                direction: "OUTWARD",
+                qty: qtyNum,
+                unitCost: Number(sp.unitCost || 0),
+                remarks: `Repairing utilization: ${body.issueDescription}`,
+                createdById: user.id,
+              },
+            });
+          }
         }
-      }
+        return createdRepair;
+      });
 
       await createAuditLog({
         entityType: "REPAIR_UTILIZATION",

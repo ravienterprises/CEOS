@@ -1,7 +1,14 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
-import { getSessionUser, getActiveCompanyId } from "@/lib/auth";
-import { computeCountdownDays } from "@/lib/domain";
+import {
+  getSessionUser,
+  getActiveCompanyId,
+  requireRole,
+  FINANCE_ROLES,
+  MANAGEMENT_ROLES,
+  PROCUREMENT_ROLES,
+} from "@/lib/auth";
+import { computeCountdownDays, nextSequenceNumber } from "@/lib/domain";
 import { createAuditLog, createDocumentVersion } from "@/lib/audit";
 
 export async function GET() {
@@ -109,37 +116,68 @@ export async function POST(req: NextRequest) {
 
   try {
     if (action === "RECORD_CASH_RECEIPT") {
+      const denied = requireRole(user, FINANCE_ROLES, "record cash receipts");
+      if (denied) return denied;
+
+      const amt = Number(body.amount);
+      if (!Number.isFinite(amt) || amt <= 0) {
+        return NextResponse.json({ error: "Receipt amount must be greater than zero." }, { status: 400 });
+      }
+
       const invoice = await prisma.billingDocument.findUnique({
         where: { id: body.billingDocumentId },
       });
-      if (!invoice) return NextResponse.json({ error: "Invoice not found" }, { status: 404 });
+      if (!invoice || invoice.companyId !== companyId) {
+        return NextResponse.json({ error: "Invoice not found in active company" }, { status: 404 });
+      }
+      if (amt > invoice.balanceOutstanding + 0.01) {
+        return NextResponse.json(
+          {
+            error: `Cash receipt (₹${amt.toFixed(2)}) exceeds remaining balance (₹${invoice.balanceOutstanding.toFixed(2)}).`,
+          },
+          { status: 400 }
+        );
+      }
 
-      const amt = Number(body.amount);
-      const count = await prisma.cashReceipt.count({ where: { companyId } });
-      const receipt = await prisma.cashReceipt.create({
-        data: {
-          companyId,
-          clientId: invoice.clientId,
-          billingDocumentId: invoice.id,
-          receiptNo: body.receiptNo || `CR-${String(count + 1).padStart(4, "0")}`,
-          date: body.date || new Date().toISOString().slice(0, 10),
-          amount: amt,
-          receivedBy: body.receivedBy || user.name,
-          reconciled: true,
-          remarks: body.remarks || null,
-          createdById: user.id,
-        },
+      const existingReceipts = await prisma.cashReceipt.findMany({
+        where: { companyId },
+        select: { receiptNo: true },
       });
+      const receiptNo =
+        body.receiptNo ||
+        nextSequenceNumber(
+          "CR-2627-",
+          existingReceipts.map((r: { receiptNo: string }) => r.receiptNo),
+          4
+        );
 
-      const newCollected = Number((invoice.amountCollected + amt).toFixed(2));
-      const newBalance = Number(Math.max(0, invoice.balanceOutstanding - amt).toFixed(2));
-      await prisma.billingDocument.update({
-        where: { id: invoice.id },
-        data: {
-          amountCollected: newCollected,
-          balanceOutstanding: newBalance,
-          status: newBalance <= 0.01 ? "PAID" : "PARTIALLY_PAID",
-        },
+      const receipt = await prisma.$transaction(async (tx) => {
+        const created = await tx.cashReceipt.create({
+          data: {
+            companyId,
+            clientId: invoice.clientId,
+            billingDocumentId: invoice.id,
+            receiptNo,
+            date: body.date || new Date().toISOString().slice(0, 10),
+            amount: amt,
+            receivedBy: body.receivedBy || user.name,
+            reconciled: true,
+            remarks: body.remarks || null,
+            createdById: user.id,
+          },
+        });
+
+        const newCollected = Number((invoice.amountCollected + amt).toFixed(2));
+        const newBalance = Number(Math.max(0, invoice.balanceOutstanding - amt).toFixed(2));
+        await tx.billingDocument.update({
+          where: { id: invoice.id },
+          data: {
+            amountCollected: newCollected,
+            balanceOutstanding: newBalance,
+            status: newBalance <= 0.01 ? "PAID" : "PARTIALLY_PAID",
+          },
+        });
+        return created;
       });
 
       await createAuditLog({
@@ -153,10 +191,20 @@ export async function POST(req: NextRequest) {
     }
 
     if (action === "RECORD_CHEQUE_RECEIPT") {
+      const denied = requireRole(user, FINANCE_ROLES, "record cheque receipts");
+      if (denied) return denied;
+
+      const amt = Number(body.amount);
+      if (!Number.isFinite(amt) || amt <= 0) {
+        return NextResponse.json({ error: "Cheque amount must be greater than zero." }, { status: 400 });
+      }
+
       const invoice = await prisma.billingDocument.findUnique({
         where: { id: body.billingDocumentId },
       });
-      if (!invoice) return NextResponse.json({ error: "Invoice not found" }, { status: 404 });
+      if (!invoice || invoice.companyId !== companyId) {
+        return NextResponse.json({ error: "Invoice not found in active company" }, { status: 404 });
+      }
 
       const chq = await prisma.chequeReceipt.create({
         data: {
@@ -166,7 +214,7 @@ export async function POST(req: NextRequest) {
           chequeNo: body.chequeNo,
           bankName: body.bankName,
           chequeDate: body.chequeDate,
-          amount: Number(body.amount),
+          amount: amt,
           claimStatus: body.claimStatus || "RECEIVED",
           reconciled: false,
           remarks: body.remarks || null,
@@ -184,37 +232,47 @@ export async function POST(req: NextRequest) {
     }
 
     if (action === "UPDATE_CHEQUE_STATUS") {
+      const denied = requireRole(user, FINANCE_ROLES, "update cheque status");
+      if (denied) return denied;
+
       const chq = await prisma.chequeReceipt.findUnique({ where: { id: body.id } });
-      if (!chq) return NextResponse.json({ error: "Cheque not found" }, { status: 404 });
+      if (!chq || chq.companyId !== companyId) {
+        return NextResponse.json({ error: "Cheque not found in active company" }, { status: 404 });
+      }
+      if (chq.claimStatus === "CLAIMED_CLEARED") {
+        return NextResponse.json({ error: "Cheque is already cleared and reconciled." }, { status: 400 });
+      }
 
       const nextStatus = body.claimStatus;
-      const wasCleared = chq.claimStatus === "CLAIMED_CLEARED";
-      const updated = await prisma.chequeReceipt.update({
-        where: { id: chq.id },
-        data: {
-          claimStatus: nextStatus,
-          clearedDate: nextStatus === "CLAIMED_CLEARED" ? new Date().toISOString().slice(0, 10) : null,
-          reconciled: nextStatus === "CLAIMED_CLEARED",
-        },
-      });
-
-      if (nextStatus === "CLAIMED_CLEARED" && !wasCleared) {
-        const invoice = await prisma.billingDocument.findUnique({
-          where: { id: chq.billingDocumentId },
+      const updated = await prisma.$transaction(async (tx) => {
+        const up = await tx.chequeReceipt.update({
+          where: { id: chq.id },
+          data: {
+            claimStatus: nextStatus,
+            clearedDate: nextStatus === "CLAIMED_CLEARED" ? new Date().toISOString().slice(0, 10) : null,
+            reconciled: nextStatus === "CLAIMED_CLEARED",
+          },
         });
-        if (invoice) {
-          const newCollected = Number((invoice.amountCollected + chq.amount).toFixed(2));
-          const newBalance = Number(Math.max(0, invoice.balanceOutstanding - chq.amount).toFixed(2));
-          await prisma.billingDocument.update({
-            where: { id: invoice.id },
-            data: {
-              amountCollected: newCollected,
-              balanceOutstanding: newBalance,
-              status: newBalance <= 0.01 ? "PAID" : "PARTIALLY_PAID",
-            },
+
+        if (nextStatus === "CLAIMED_CLEARED") {
+          const invoice = await tx.billingDocument.findUnique({
+            where: { id: chq.billingDocumentId },
           });
+          if (invoice) {
+            const newCollected = Number((invoice.amountCollected + chq.amount).toFixed(2));
+            const newBalance = Number(Math.max(0, invoice.balanceOutstanding - chq.amount).toFixed(2));
+            await tx.billingDocument.update({
+              where: { id: invoice.id },
+              data: {
+                amountCollected: newCollected,
+                balanceOutstanding: newBalance,
+                status: newBalance <= 0.01 ? "PAID" : "PARTIALLY_PAID",
+              },
+            });
+          }
         }
-      }
+        return up;
+      });
 
       await createAuditLog({
         entityType: "CHEQUE_RECEIPT",
@@ -227,13 +285,18 @@ export async function POST(req: NextRequest) {
     }
 
     if (action === "CREATE_QUOTATION" || action === "UPDATE_QUOTATION") {
+      const denied = requireRole(user, MANAGEMENT_ROLES, "create or update quotations");
+      if (denied) return denied;
+
       const items: Array<{ description: string; unit: string; qty: number; rate: number; amount: number }> =
         body.items || [];
       const totalAmount = items.reduce((s, it) => s + Number(it.amount || it.qty * it.rate), 0);
 
       if (action === "UPDATE_QUOTATION" && body.id) {
         const existing = await prisma.quotation.findUnique({ where: { id: body.id } });
-        if (!existing) return NextResponse.json({ error: "Quotation not found" }, { status: 404 });
+        if (!existing || existing.companyId !== companyId) {
+          return NextResponse.json({ error: "Quotation not found in active company" }, { status: 404 });
+        }
         const nextVer = existing.currentVersion + 1;
         const updated = await prisma.quotation.update({
           where: { id: existing.id },
@@ -264,13 +327,28 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ record: updated });
       }
 
-      const count = await prisma.quotation.count({ where: { companyId } });
+      const client = await prisma.client.findUnique({ where: { id: body.clientId } });
+      if (!client || client.companyId !== companyId) {
+        return NextResponse.json({ error: "Client not found in active company" }, { status: 404 });
+      }
+
+      const existingQuotes = await prisma.quotation.findMany({
+        where: { companyId },
+        select: { quoteNo: true },
+      });
+      const quoteNo =
+        body.quoteNo ||
+        nextSequenceNumber(
+          "CE/QT/26-27/",
+          existingQuotes.map((q: { quoteNo: string }) => q.quoteNo)
+        );
+
       const created = await prisma.quotation.create({
         data: {
           companyId,
           clientId: body.clientId,
           siteId: body.siteId || null,
-          quoteNo: body.quoteNo || `CE/QT/26-27/${String(count + 1).padStart(3, "0")}`,
+          quoteNo,
           quoteDate: body.quoteDate || new Date().toISOString().slice(0, 10),
           title: body.title,
           itemsJson: JSON.stringify(items),
@@ -299,10 +377,30 @@ export async function POST(req: NextRequest) {
     }
 
     if (action === "CREATE_WORK_ORDER") {
+      const denied = requireRole(user, MANAGEMENT_ROLES, "issue work orders");
+      if (denied) return denied;
+
+      const [client, site] = await Promise.all([
+        prisma.client.findUnique({ where: { id: body.clientId } }),
+        prisma.site.findUnique({ where: { id: body.siteId } }),
+      ]);
+      if (!client || client.companyId !== companyId || !site || site.companyId !== companyId) {
+        return NextResponse.json({ error: "Client or Site not found in active company" }, { status: 404 });
+      }
+
       const items: Array<{ typeOfWork?: string; description: string; unit: string; qty: number; rate: number; amount: number }> =
         body.items || [];
       const contractValue = items.reduce((s, it) => s + Number(it.amount || it.qty * it.rate), 0);
-      const count = await prisma.workOrder.count({ where: { companyId } });
+      const existingWos = await prisma.workOrder.findMany({
+        where: { companyId },
+        select: { woNo: true },
+      });
+      const woNo =
+        body.woNo ||
+        nextSequenceNumber(
+          "CE/WO/26-27/",
+          existingWos.map((w: { woNo: string }) => w.woNo)
+        );
 
       const created = await prisma.workOrder.create({
         data: {
@@ -310,7 +408,7 @@ export async function POST(req: NextRequest) {
           clientId: body.clientId,
           siteId: body.siteId,
           quotationId: body.quotationId || null,
-          woNo: body.woNo || `CE/WO/26-27/${String(count + 1).padStart(3, "0")}`,
+          woNo,
           woDate: body.woDate || new Date().toISOString().slice(0, 10),
           title: body.title,
           itemsJson: JSON.stringify(items),
@@ -339,10 +437,13 @@ export async function POST(req: NextRequest) {
     }
 
     if (action === "CREATE_VARIATION_SHEET") {
+      const denied = requireRole(user, ["ADMIN", "PROJECT_MANAGER"], "create variation sheets");
+      if (denied) return denied;
+
       const wo = await prisma.workOrder.findUnique({ where: { id: body.workOrderId } });
-      if (!wo) {
+      if (!wo || wo.companyId !== companyId) {
         return NextResponse.json(
-          { error: "Variation Sheet requires an already issued Work Order." },
+          { error: "Variation Sheet requires an already issued Work Order in active company." },
           { status: 400 }
         );
       }
@@ -354,36 +455,46 @@ export async function POST(req: NextRequest) {
         0
       );
       const nextVer = wo.currentVersion + 1;
-      const vsCount = await prisma.variationSheet.count({ where: { companyId } });
-      const variationNo =
-        body.variationNo || `CE/VS/26-27/${String(vsCount + 1).padStart(3, "0")}`;
-
-      const vs = await prisma.variationSheet.create({
-        data: {
-          companyId,
-          workOrderId: wo.id,
-          variationNo,
-          date: body.date || new Date().toISOString().slice(0, 10),
-          reason: body.reason,
-          itemsJson: JSON.stringify(deltaItems),
-          netDeltaAmount,
-          createdVersionNo: nextVer,
-          approvedById: user.id,
-          createdById: user.id,
-        },
+      const existingVs = await prisma.variationSheet.findMany({
+        where: { companyId },
+        select: { variationNo: true },
       });
+      const variationNo =
+        body.variationNo ||
+        nextSequenceNumber(
+          "CE/VS/26-27/",
+          existingVs.map((v: { variationNo: string }) => v.variationNo)
+        );
 
-      const existingItems = JSON.parse(wo.itemsJson || "[]");
-      const mergedItems = [...existingItems, ...deltaItems];
-      const updatedWo = await prisma.workOrder.update({
-        where: { id: wo.id },
-        data: {
-          itemsJson: JSON.stringify(mergedItems),
-          contractValue: Number((wo.contractValue + netDeltaAmount).toFixed(2)),
-          currentVersion: nextVer,
-          status: "AMENDED",
-          updatedById: user.id,
-        },
+      const { vs, updatedWo } = await prisma.$transaction(async (tx) => {
+        const createdVs = await tx.variationSheet.create({
+          data: {
+            companyId,
+            workOrderId: wo.id,
+            variationNo,
+            date: body.date || new Date().toISOString().slice(0, 10),
+            reason: body.reason,
+            itemsJson: JSON.stringify(deltaItems),
+            netDeltaAmount,
+            createdVersionNo: nextVer,
+            approvedById: user.id,
+            createdById: user.id,
+          },
+        });
+
+        const existingItems = JSON.parse(wo.itemsJson || "[]");
+        const mergedItems = [...existingItems, ...deltaItems];
+        const upWo = await tx.workOrder.update({
+          where: { id: wo.id },
+          data: {
+            itemsJson: JSON.stringify(mergedItems),
+            contractValue: Number((wo.contractValue + netDeltaAmount).toFixed(2)),
+            currentVersion: nextVer,
+            status: "AMENDED",
+            updatedById: user.id,
+          },
+        });
+        return { vs: createdVs, updatedWo: upWo };
       });
 
       await createDocumentVersion({
@@ -407,6 +518,14 @@ export async function POST(req: NextRequest) {
     }
 
     if (action === "CREATE_ESCALATION") {
+      const denied = requireRole(user, PROCUREMENT_ROLES, "log escalations");
+      if (denied) return denied;
+
+      const site = await prisma.site.findUnique({ where: { id: body.siteId } });
+      if (!site || site.companyId !== companyId) {
+        return NextResponse.json({ error: "Site not found in active company" }, { status: 404 });
+      }
+
       const created = await prisma.escalationRecord.create({
         data: {
           companyId,

@@ -10,7 +10,17 @@ import {
   ArrowRightLeft,
   Plus,
   Edit3,
+  Trash2,
 } from "lucide-react";
+
+interface LineItem {
+  description: string;
+  hsnSac?: string;
+  unit: string;
+  qty: number;
+  rate: number;
+  gstRate: number;
+}
 
 interface BillingDoc {
   id: string;
@@ -53,14 +63,6 @@ interface BillingPayload {
     accountNo?: string;
     ifsc?: string;
   } | null;
-  auditLogs: Array<{
-    id: string;
-    entityId: string;
-    action: string;
-    summary: string;
-    userName: string;
-    createdAt: string;
-  }>;
 }
 
 const CATEGORIES = [
@@ -75,6 +77,15 @@ const CATEGORIES = [
   "CN",
   "DN",
 ];
+
+const DEFAULT_LINE: LineItem = {
+  description: "110mm RCC Core Cutting & Anchoring",
+  hsnSac: "9954",
+  unit: "NOS",
+  qty: 50,
+  rate: 850,
+  gstRate: 18,
+};
 
 export default function BillingPage() {
   const [data, setData] = useState<BillingPayload | null>(null);
@@ -95,14 +106,10 @@ export default function BillingPage() {
     workOrderId: "",
     linkedInvoiceId: "",
     docDate: new Date().toISOString().slice(0, 10),
-    description: "110mm RCC Core Cutting & Anchoring",
-    unit: "NOS",
-    qty: 50,
-    rate: 850,
-    gstRate: 18,
     notes: "",
     changeNote: "",
   });
+  const [items, setItems] = useState<LineItem[]>([{ ...DEFAULT_LINE }]);
 
   const load = useCallback(async () => {
     const res = await fetch("/api/billing");
@@ -139,16 +146,12 @@ export default function BillingPage() {
         docDate: form.docDate,
         notes: form.notes,
         changeNote: form.changeNote,
-        items: [
-          {
-            description: form.description,
-            hsnSac: "9954",
-            unit: form.unit,
-            qty: Number(form.qty),
-            rate: Number(form.rate),
-            gstRate: Number(form.gstRate),
-          },
-        ],
+        items: items.map((it) => ({
+          ...it,
+          qty: Number(it.qty),
+          rate: Number(it.rate),
+          gstRate: form.docCategory === "WITHOUT_GST" ? 0 : Number(it.gstRate),
+        })),
       }),
     });
     const out = await res.json();
@@ -160,6 +163,7 @@ export default function BillingPage() {
       `${out.record.docCategory} ${out.record.docNo} saved (v${out.record.currentVersion}) & logged in Sales Ledger!`
     );
     setForm({ ...form, id: "", changeNote: "", linkedInvoiceId: "" });
+    setItems([{ ...DEFAULT_LINE }]);
     await load();
   }
 
@@ -176,16 +180,19 @@ export default function BillingPage() {
   }
 
   async function convertPiToTi(id: string) {
+    setMsg("");
     const res = await fetch("/api/billing", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ action: "CONVERT_PI_TO_TI", id }),
     });
     const out = await res.json();
-    if (res.ok) {
-      setMsg(`Converted Proforma Invoice to Tax Invoice ${out.record.docNo}!`);
-      await load();
+    if (!res.ok) {
+      setMsg(out.error || "Failed to convert PI to TI");
+      return;
     }
+    setMsg(`Converted Proforma Invoice to Tax Invoice ${out.record.docNo}!`);
+    await load();
   }
 
   return (
@@ -194,138 +201,223 @@ export default function BillingPage() {
       subtitle="GST Invoice, Without GST, RA Bill, BOQ Bill, TA Bill, PI, TI, CN (deducts from Invoice), DN"
     >
       <div className="space-y-4">
-        {/* Create / Edit Billing Form */}
+        {/* Create / Edit Multi-Line Billing Form */}
         <div className="no-print bg-white border border-slate-200 rounded-xl p-4 shadow-sm">
-          <h3 className="text-sm font-bold text-slate-900 mb-3 flex items-center gap-2">
-            <Plus className="w-4 h-4 text-amber-500" />
-            {form.id ? `Edit Billing Document (Creates Next Version)` : `Generate New Bill / Invoice / CN / DN`}
-          </h3>
-          <form onSubmit={handleSubmit} className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2.5 text-xs">
-            <select
-              value={form.docCategory}
-              onChange={(e) => setForm({ ...form, docCategory: e.target.value })}
-              className="border rounded px-2.5 py-2 font-semibold"
-            >
-              <option value="TI">TI (Tax Invoice / GST)</option>
-              <option value="GST_INVOICE">GST Invoice</option>
-              <option value="WITHOUT_GST">Invoice Without GST</option>
-              <option value="RA_BILL">RA Bill</option>
-              <option value="BOQ_BILL">BOQ Bill</option>
-              <option value="TA_BILL">TA Bill</option>
-              <option value="PI">PI (Proforma Invoice)</option>
-              <option value="CN">CN (Credit Note — Deducts from Invoice)</option>
-              <option value="DN">DN (Debit Note)</option>
-            </select>
-
-            <select
-              required
-              value={form.clientId}
-              onChange={(e) => setForm({ ...form, clientId: e.target.value })}
-              className="border rounded px-2.5 py-2"
-            >
-              <option value="">Select Client...</option>
-              {data?.clients.map((c) => (
-                <option key={c.id} value={c.id}>{c.name}</option>
-              ))}
-            </select>
-
-            <select
-              required
-              value={form.siteId}
-              onChange={(e) => setForm({ ...form, siteId: e.target.value })}
-              className="border rounded px-2.5 py-2"
-            >
-              <option value="">Select Site...</option>
-              {data?.sites.map((s) => (
-                <option key={s.id} value={s.id}>{s.name}</option>
-              ))}
-            </select>
-
-            <select
-              required={form.docCategory === "CN"}
-              value={form.linkedInvoiceId}
-              onChange={(e) => setForm({ ...form, linkedInvoiceId: e.target.value })}
-              className={`border rounded px-2.5 py-2 ${
-                form.docCategory === "CN" ? "border-rose-400 bg-rose-50 font-semibold" : ""
-              }`}
-            >
-              <option value="">
-                {form.docCategory === "CN"
-                  ? "REQUIRED: Select Target Invoice for CN..."
-                  : "Linked Invoice / WO (Optional)"}
-              </option>
-              {existingInvoicesForCN.map((inv) => (
-                <option key={inv.id} value={inv.id}>
-                  {inv.docNo} ({inv.client.name} — Net {formatINR(inv.netEffectiveValue)})
-                </option>
-              ))}
-            </select>
-
-            <input
-              type="date"
-              value={form.docDate}
-              onChange={(e) => setForm({ ...form, docDate: e.target.value })}
-              className="border rounded px-2.5 py-2"
-            />
-
-            <select
-              value={form.workOrderId}
-              onChange={(e) => setForm({ ...form, workOrderId: e.target.value })}
-              className="border rounded px-2.5 py-2"
-            >
-              <option value="">Work Order (Optional)</option>
-              {data?.workOrders.map((wo) => (
-                <option key={wo.id} value={wo.id}>{wo.woNo}</option>
-              ))}
-            </select>
-
-            <input
-              required
-              placeholder="Line Item Description"
-              value={form.description}
-              onChange={(e) => setForm({ ...form, description: e.target.value })}
-              className="lg:col-span-2 border rounded px-2.5 py-2"
-            />
-            <input
-              type="number"
-              required
-              placeholder="Qty"
-              value={form.qty}
-              onChange={(e) => setForm({ ...form, qty: Number(e.target.value) })}
-              className="border rounded px-2.5 py-2"
-            />
-            <input
-              type="number"
-              required
-              placeholder="Rate ₹"
-              value={form.rate}
-              onChange={(e) => setForm({ ...form, rate: Number(e.target.value) })}
-              className="border rounded px-2.5 py-2"
-            />
-            <input
-              type="number"
-              placeholder="GST %"
-              disabled={form.docCategory === "WITHOUT_GST"}
-              value={form.docCategory === "WITHOUT_GST" ? 0 : form.gstRate}
-              onChange={(e) => setForm({ ...form, gstRate: Number(e.target.value) })}
-              className="border rounded px-2.5 py-2"
-            />
-            <button
-              type="submit"
-              className="bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold rounded-lg px-3 py-2"
-            >
-              {form.id ? "Save New Version" : "Issue & Log in Ledger"}
-            </button>
-
+          <div className="flex items-center justify-between mb-3">
+            <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+              <Plus className="w-4 h-4 text-amber-500" />
+              {form.id ? "Edit Billing Document (Creates Next Version)" : "Generate New Bill / Invoice / CN / DN"}
+            </h3>
             {form.id && (
-              <input
-                required
-                placeholder="Reason for edit (recorded in Version Control)..."
-                value={form.changeNote}
-                onChange={(e) => setForm({ ...form, changeNote: e.target.value })}
-                className="lg:col-span-6 border border-amber-300 bg-amber-50 rounded px-2.5 py-2"
-              />
+              <button
+                type="button"
+                onClick={() => {
+                  setForm({ ...form, id: "", changeNote: "" });
+                  setItems([{ ...DEFAULT_LINE }]);
+                }}
+                className="text-xs px-2.5 py-1 rounded bg-slate-100 font-semibold"
+              >
+                Cancel Edit
+              </button>
             )}
+          </div>
+
+          <form onSubmit={handleSubmit} className="space-y-3 text-xs">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2.5">
+              <select
+                value={form.docCategory}
+                disabled={Boolean(form.id)}
+                onChange={(e) => setForm({ ...form, docCategory: e.target.value })}
+                className="border rounded px-2.5 py-2 font-semibold"
+              >
+                <option value="TI">TI (Tax Invoice / GST)</option>
+                <option value="GST_INVOICE">GST Invoice</option>
+                <option value="WITHOUT_GST">Invoice Without GST</option>
+                <option value="RA_BILL">RA Bill</option>
+                <option value="BOQ_BILL">BOQ Bill</option>
+                <option value="TA_BILL">TA Bill</option>
+                <option value="PI">PI (Proforma Invoice)</option>
+                <option value="CN">CN (Credit Note — Deducts from Invoice)</option>
+                <option value="DN">DN (Debit Note)</option>
+              </select>
+
+              <select
+                required
+                value={form.clientId}
+                onChange={(e) => setForm({ ...form, clientId: e.target.value })}
+                className="border rounded px-2.5 py-2"
+              >
+                <option value="">Select Client...</option>
+                {data?.clients.map((c) => (
+                  <option key={c.id} value={c.id}>{c.name}</option>
+                ))}
+              </select>
+
+              <select
+                required
+                value={form.siteId}
+                onChange={(e) => setForm({ ...form, siteId: e.target.value })}
+                className="border rounded px-2.5 py-2"
+              >
+                <option value="">Select Site...</option>
+                {data?.sites.map((s) => (
+                  <option key={s.id} value={s.id}>{s.name}</option>
+                ))}
+              </select>
+
+              <select
+                required={form.docCategory === "CN"}
+                value={form.linkedInvoiceId}
+                onChange={(e) => setForm({ ...form, linkedInvoiceId: e.target.value })}
+                className={`border rounded px-2.5 py-2 ${
+                  form.docCategory === "CN" ? "border-rose-400 bg-rose-50 font-semibold" : ""
+                }`}
+              >
+                <option value="">
+                  {form.docCategory === "CN"
+                    ? "REQUIRED: Select Target Invoice for CN..."
+                    : "Linked Invoice / WO (Optional)"}
+                </option>
+                {existingInvoicesForCN.map((inv) => (
+                  <option key={inv.id} value={inv.id}>
+                    {inv.docNo} ({inv.client.name} — Net {formatINR(inv.netEffectiveValue)})
+                  </option>
+                ))}
+              </select>
+
+              <input
+                type="date"
+                value={form.docDate}
+                onChange={(e) => setForm({ ...form, docDate: e.target.value })}
+                className="border rounded px-2.5 py-2"
+              />
+
+              <select
+                value={form.workOrderId}
+                onChange={(e) => setForm({ ...form, workOrderId: e.target.value })}
+                className="border rounded px-2.5 py-2"
+              >
+                <option value="">Work Order (Optional)</option>
+                {data?.workOrders.map((wo) => (
+                  <option key={wo.id} value={wo.id}>{wo.woNo}</option>
+                ))}
+              </select>
+            </div>
+
+            {/* Multi-line Items */}
+            <div className="space-y-2 bg-slate-50 p-3 rounded-lg border border-slate-200">
+              <div className="flex items-center justify-between">
+                <span className="font-bold text-slate-700">Line Items ({items.length})</span>
+                <button
+                  type="button"
+                  onClick={() => setItems([...items, { ...DEFAULT_LINE, description: "" }])}
+                  className="px-2.5 py-1 rounded bg-slate-900 text-white font-semibold flex items-center gap-1"
+                >
+                  <Plus className="w-3 h-3" /> Add Line Item
+                </button>
+              </div>
+              {items.map((it, idx) => (
+                <div key={idx} className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center">
+                  <input
+                    required
+                    placeholder="Line Item Description"
+                    value={it.description}
+                    onChange={(e) => {
+                      const next = [...items];
+                      next[idx] = { ...next[idx], description: e.target.value };
+                      setItems(next);
+                    }}
+                    className="sm:col-span-5 border rounded px-2.5 py-1.5"
+                  />
+                  <input
+                    placeholder="Unit"
+                    value={it.unit}
+                    onChange={(e) => {
+                      const next = [...items];
+                      next[idx] = { ...next[idx], unit: e.target.value };
+                      setItems(next);
+                    }}
+                    className="sm:col-span-1 border rounded px-2 py-1.5"
+                  />
+                  <input
+                    type="number"
+                    required
+                    min="0"
+                    step="0.01"
+                    placeholder="Qty"
+                    value={it.qty}
+                    onChange={(e) => {
+                      const next = [...items];
+                      next[idx] = { ...next[idx], qty: Number(e.target.value) };
+                      setItems(next);
+                    }}
+                    className="sm:col-span-2 border rounded px-2 py-1.5"
+                  />
+                  <input
+                    type="number"
+                    required
+                    min="0"
+                    step="0.01"
+                    placeholder="Rate ₹"
+                    value={it.rate}
+                    onChange={(e) => {
+                      const next = [...items];
+                      next[idx] = { ...next[idx], rate: Number(e.target.value) };
+                      setItems(next);
+                    }}
+                    className="sm:col-span-2 border rounded px-2 py-1.5"
+                  />
+                  <input
+                    type="number"
+                    placeholder="GST %"
+                    disabled={form.docCategory === "WITHOUT_GST"}
+                    value={form.docCategory === "WITHOUT_GST" ? 0 : it.gstRate}
+                    onChange={(e) => {
+                      const next = [...items];
+                      next[idx] = { ...next[idx], gstRate: Number(e.target.value) };
+                      setItems(next);
+                    }}
+                    className="sm:col-span-1 border rounded px-2 py-1.5"
+                  />
+                  <div className="sm:col-span-1 flex justify-end">
+                    {items.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={() => setItems(items.filter((_, i) => i !== idx))}
+                        className="p-1.5 text-rose-600 hover:bg-rose-50 rounded"
+                        title="Remove line"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-6 gap-2.5">
+              <input
+                placeholder="Notes / Terms (Optional)"
+                value={form.notes}
+                onChange={(e) => setForm({ ...form, notes: e.target.value })}
+                className="sm:col-span-4 border rounded px-2.5 py-2"
+              />
+              {form.id && (
+                <input
+                  required
+                  placeholder="Reason for edit (recorded in Version Control)..."
+                  value={form.changeNote}
+                  onChange={(e) => setForm({ ...form, changeNote: e.target.value })}
+                  className="sm:col-span-4 border border-amber-300 bg-amber-50 rounded px-2.5 py-2"
+                />
+              )}
+              <button
+                type="submit"
+                className="sm:col-span-2 bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold rounded-lg px-3 py-2"
+              >
+                {form.id ? "Save New Version" : "Issue & Log in Ledger"}
+              </button>
+            </div>
           </form>
         </div>
 
@@ -417,10 +509,10 @@ export default function BillingPage() {
                       >
                         <History className="w-3 h-3" /> Audit
                       </button>
-                      {d.docCategory !== "CN" && (
+                      {d.docCategory !== "CN" && d.status !== "CONVERTED" && (
                         <button
                           onClick={() => {
-                            const items = JSON.parse(d.itemsJson || "[]");
+                            const parsed: LineItem[] = JSON.parse(d.itemsJson || "[]");
                             setForm({
                               id: d.id,
                               docCategory: d.docCategory,
@@ -429,14 +521,21 @@ export default function BillingPage() {
                               workOrderId: "",
                               linkedInvoiceId: d.linkedInvoiceId || "",
                               docDate: d.docDate,
-                              description: items[0]?.description || "",
-                              unit: items[0]?.unit || "NOS",
-                              qty: items[0]?.qty || 1,
-                              rate: items[0]?.rate || 0,
-                              gstRate: items[0]?.gstRate ?? 18,
                               notes: d.notes || "",
                               changeNote: "",
                             });
+                            setItems(
+                              parsed.length > 0
+                                ? parsed.map((p) => ({
+                                    description: p.description || "",
+                                    hsnSac: p.hsnSac || "9954",
+                                    unit: p.unit || "NOS",
+                                    qty: Number(p.qty || 1),
+                                    rate: Number(p.rate || 0),
+                                    gstRate: Number(p.gstRate ?? 18),
+                                  }))
+                                : [{ ...DEFAULT_LINE }]
+                            );
                           }}
                           className="px-2 py-1 rounded bg-blue-50 text-blue-700 flex items-center gap-1"
                         >

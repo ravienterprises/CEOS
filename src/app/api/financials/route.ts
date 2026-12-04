@@ -1,6 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
-import { getSessionUser, getActiveCompanyId } from "@/lib/auth";
+import {
+  getSessionUser,
+  getActiveCompanyId,
+  requireRole,
+  FINANCE_ROLES,
+} from "@/lib/auth";
 import { computeCountdownDays } from "@/lib/domain";
 import { createAuditLog } from "@/lib/audit";
 
@@ -77,7 +82,6 @@ export async function GET() {
     prisma.site.findMany({ where: { companyId }, include: { client: true }, orderBy: { name: "asc" } }),
   ]);
 
-  // Receivables (Client-wise & Site-wise Outstanding + Aging)
   const billableDocs = billingDocs.filter((d) => d.docCategory !== "CN" && d.docCategory !== "PI");
   const clientOutstanding = clients.map((c) => {
     const docs = billableDocs.filter((d) => d.clientId === c.id);
@@ -111,7 +115,6 @@ export async function GET() {
     };
   });
 
-  // Retention Amount Record & Tax summary
   const retentionRecords = billableDocs
     .filter((d) => d.retentionHeld > 0 || d.tdsDeducted > 0)
     .map((d) => ({
@@ -128,7 +131,6 @@ export async function GET() {
       retentionHeld: d.retentionHeld,
     }));
 
-  // Operator Wages vs Advances Reconciliation
   const workerReconcile = workers.map((w) => {
     const wSchedules = schedules.filter((s) => s.workerId === w.id);
     const totalShifts = wSchedules.reduce((sum, s) => sum + s.shiftFactor, 0);
@@ -145,7 +147,6 @@ export async function GET() {
     };
   });
 
-  // Multi-company reconciliation summary
   const allCompanyBills = await prisma.billingDocument.findMany({
     where: { docCategory: { notIn: ["CN", "PI"] } },
   });
@@ -195,6 +196,11 @@ export async function POST(req: NextRequest) {
 
   try {
     if (action === "CREATE_PAYABLE") {
+      const amount = Number(body.amount);
+      if (!Number.isFinite(amount) || amount <= 0) {
+        return NextResponse.json({ error: "Payable amount must be greater than zero." }, { status: 400 });
+      }
+
       const created = await prisma.payableRequest.create({
         data: {
           companyId,
@@ -202,7 +208,7 @@ export async function POST(req: NextRequest) {
           referenceNo: body.referenceNo || null,
           partyName: body.partyName,
           siteId: body.siteId || null,
-          amount: Number(body.amount),
+          amount,
           dueDate: body.dueDate || new Date().toISOString().slice(0, 10),
           description: body.description,
           approvalStatus: "PENDING_ADMIN",
@@ -227,40 +233,62 @@ export async function POST(req: NextRequest) {
           { status: 403 }
         );
       }
-      const approve = action === "APPROVE_PAYABLE";
-      const updated = await prisma.payableRequest.update({
-        where: { id: body.id },
-        data: {
-          approvalStatus: approve ? "APPROVED" : "REJECTED",
-          approvedById: user.id,
-          approvedByName: user.name,
-          approvedAt: new Date(),
-          paymentStatus: approve ? "READY_TO_PAY" : "LOCKED_UNTIL_APPROVED",
-        },
-      });
 
-      // Sync linked records if any
-      if (updated.referenceId) {
-        if (updated.payableType === "MATERIAL_PURCHASE") {
-          await prisma.purchaseBill.update({
-            where: { id: updated.referenceId },
-            data: {
-              approvalStatus: approve ? "APPROVED" : "REJECTED",
-              approvedById: user.id,
-              approvedAt: new Date(),
-            },
-          });
-        } else if (updated.payableType === "SALARY_ADVANCE") {
-          await prisma.workerAdvance.update({
-            where: { id: updated.referenceId },
-            data: {
-              approvalStatus: approve ? "APPROVED" : "REJECTED",
-              approvedById: user.id,
-              approvedAt: new Date(),
-            },
-          });
-        }
+      const existing = await prisma.payableRequest.findUnique({ where: { id: body.id } });
+      if (!existing || existing.companyId !== companyId) {
+        return NextResponse.json({ error: "Payable request not found in active company" }, { status: 404 });
       }
+      if (existing.paymentStatus === "PAID") {
+        return NextResponse.json(
+          { error: "Cannot change approval status after payment has already been executed." },
+          { status: 400 }
+        );
+      }
+
+      const approve = action === "APPROVE_PAYABLE";
+      const updated = await prisma.$transaction(async (tx) => {
+        const up = await tx.payableRequest.update({
+          where: { id: existing.id },
+          data: {
+            approvalStatus: approve ? "APPROVED" : "REJECTED",
+            approvedById: user.id,
+            approvedByName: user.name,
+            approvedAt: new Date(),
+            paymentStatus: approve ? "READY_TO_PAY" : "LOCKED_UNTIL_APPROVED",
+          },
+        });
+
+        if (up.referenceId) {
+          if (up.payableType === "MATERIAL_PURCHASE") {
+            await tx.purchaseBill.update({
+              where: { id: up.referenceId },
+              data: {
+                approvalStatus: approve ? "APPROVED" : "REJECTED",
+                approvedById: user.id,
+                approvedAt: new Date(),
+              },
+            });
+          } else if (up.payableType === "SALARY_ADVANCE") {
+            await tx.workerAdvance.update({
+              where: { id: up.referenceId },
+              data: {
+                approvalStatus: approve ? "APPROVED" : "REJECTED",
+                approvedById: user.id,
+                approvedAt: new Date(),
+              },
+            });
+          } else if (up.payableType === "PETTY_SUSPENSE") {
+            await tx.pettyCashEntry.update({
+              where: { id: up.referenceId },
+              data: {
+                approvalStatus: approve ? "APPROVED" : "REJECTED",
+                approvedById: user.id,
+              },
+            });
+          }
+        }
+        return up;
+      });
 
       await createAuditLog({
         entityType: "PAYABLE",
@@ -273,55 +301,71 @@ export async function POST(req: NextRequest) {
     }
 
     if (action === "SHARE_PAYMENT_DETAILS") {
-      const payable = await prisma.payableRequest.findUnique({ where: { id: body.id } });
-      if (!payable) return NextResponse.json({ error: "Payable not found" }, { status: 404 });
+      const denied = requireRole(user, FINANCE_ROLES, "share payment execution details");
+      if (denied) return denied;
 
+      const payable = await prisma.payableRequest.findUnique({ where: { id: body.id } });
+      if (!payable || payable.companyId !== companyId) {
+        return NextResponse.json({ error: "Payable not found in active company" }, { status: 404 });
+      }
       if (payable.approvalStatus !== "APPROVED") {
         return NextResponse.json(
           { error: "Payment locked! Admin approval is required before sharing payment details." },
           { status: 403 }
         );
       }
-      if (user.role !== "ADMIN" && user.role !== "ACCOUNTS") {
-        return NextResponse.json(
-          { error: "Only Admin or Accounts can share payment execution details." },
-          { status: 403 }
-        );
+      if (payable.paymentStatus === "PAID") {
+        return NextResponse.json({ error: "Payable is already marked as PAID." }, { status: 400 });
+      }
+      if (!String(body.paymentRef || "").trim()) {
+        return NextResponse.json({ error: "UTR / Transaction Reference No. is required." }, { status: 400 });
       }
 
       const paidDate = body.paidDate || new Date().toISOString().slice(0, 10);
-      const updated = await prisma.payableRequest.update({
-        where: { id: payable.id },
-        data: {
-          paymentStatus: "PAID",
-          paymentMode: body.paymentMode || "NEFT",
-          paymentRef: body.paymentRef,
-          paidDate,
-          paymentSharedDetails: `${body.paymentMode || "NEFT"} | Ref: ${body.paymentRef} | Paid on ${paidDate} by ${user.name}`,
-        },
-      });
+      const updated = await prisma.$transaction(async (tx) => {
+        const up = await tx.payableRequest.update({
+          where: { id: payable.id },
+          data: {
+            paymentStatus: "PAID",
+            paymentMode: body.paymentMode || "NEFT",
+            paymentRef: body.paymentRef,
+            paidDate,
+            paymentSharedDetails: `${body.paymentMode || "NEFT"} | Ref: ${body.paymentRef} | Paid on ${paidDate} by ${user.name}`,
+          },
+        });
 
-      if (payable.referenceId) {
-        if (payable.payableType === "MATERIAL_PURCHASE") {
-          await prisma.purchaseBill.update({
-            where: { id: payable.referenceId },
-            data: {
-              paidAmount: payable.amount,
-              reconcileStatus: "RECONCILED",
-              paymentRef: body.paymentRef,
-              paidDate,
-            },
-          });
-        } else if (payable.payableType === "SALARY_ADVANCE") {
-          await prisma.workerAdvance.update({
-            where: { id: payable.referenceId },
-            data: {
-              paidStatus: "PAID",
-              paymentRef: body.paymentRef,
-            },
-          });
+        if (payable.referenceId) {
+          if (payable.payableType === "MATERIAL_PURCHASE") {
+            await tx.purchaseBill.update({
+              where: { id: payable.referenceId },
+              data: {
+                paidAmount: payable.amount,
+                reconcileStatus: "RECONCILED",
+                paymentRef: body.paymentRef,
+                paidDate,
+              },
+            });
+          } else if (payable.payableType === "SALARY_ADVANCE") {
+            await tx.workerAdvance.update({
+              where: { id: payable.referenceId },
+              data: {
+                paidStatus: "PAID",
+                paymentRef: body.paymentRef,
+              },
+            });
+          } else if (payable.payableType === "PETTY_SUSPENSE") {
+            await tx.pettyCashEntry.update({
+              where: { id: payable.referenceId },
+              data: {
+                paidStatus: "PAID",
+                paymentRef: body.paymentRef,
+                reconciled: true,
+              },
+            });
+          }
         }
-      }
+        return up;
+      });
 
       await createAuditLog({
         entityType: "PAYABLE",
@@ -334,34 +378,42 @@ export async function POST(req: NextRequest) {
     }
 
     if (action === "CREATE_PETTY_CASH") {
-      const entry = await prisma.pettyCashEntry.create({
-        data: {
-          companyId,
-          userId: body.userId || user.id,
-          siteId: body.siteId || null,
-          date: body.date || new Date().toISOString().slice(0, 10),
-          type: body.type || "EXPENSE",
-          category: body.category || "SITE_EXPENSE",
-          amount: Number(body.amount),
-          description: body.description,
-          approvalStatus: "PENDING_ADMIN",
-          paidStatus: "UNPAID",
-        },
-      });
-      await prisma.payableRequest.create({
-        data: {
-          companyId,
-          payableType: "PETTY_SUSPENSE",
-          referenceId: entry.id,
-          partyName: user.name,
-          siteId: body.siteId || null,
-          amount: entry.amount,
-          dueDate: entry.date,
-          description: `${entry.type}: ${entry.description}`,
-          approvalStatus: "PENDING_ADMIN",
-          paymentStatus: "LOCKED_UNTIL_APPROVED",
-          createdById: user.id,
-        },
+      const amount = Number(body.amount);
+      if (!Number.isFinite(amount) || amount <= 0) {
+        return NextResponse.json({ error: "Amount must be greater than zero." }, { status: 400 });
+      }
+
+      const entry = await prisma.$transaction(async (tx) => {
+        const createdEntry = await tx.pettyCashEntry.create({
+          data: {
+            companyId,
+            userId: body.userId || user.id,
+            siteId: body.siteId || null,
+            date: body.date || new Date().toISOString().slice(0, 10),
+            type: body.type || "EXPENSE",
+            category: body.category || "SITE_EXPENSE",
+            amount,
+            description: body.description,
+            approvalStatus: "PENDING_ADMIN",
+            paidStatus: "UNPAID",
+          },
+        });
+        await tx.payableRequest.create({
+          data: {
+            companyId,
+            payableType: "PETTY_SUSPENSE",
+            referenceId: createdEntry.id,
+            partyName: user.name,
+            siteId: body.siteId || null,
+            amount: createdEntry.amount,
+            dueDate: createdEntry.date,
+            description: `${createdEntry.type}: ${createdEntry.description}`,
+            approvalStatus: "PENDING_ADMIN",
+            paymentStatus: "LOCKED_UNTIL_APPROVED",
+            createdById: user.id,
+          },
+        });
+        return createdEntry;
       });
       return NextResponse.json({ record: entry });
     }

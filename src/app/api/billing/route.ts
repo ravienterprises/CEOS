@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
-import { getSessionUser, getActiveCompanyId } from "@/lib/auth";
-import { applyCreditNoteMath } from "@/lib/domain";
+import { getSessionUser, getActiveCompanyId, requireRole, FINANCE_ROLES } from "@/lib/auth";
+import { applyCreditNoteMath, nextSequenceNumber } from "@/lib/domain";
 import { createAuditLog, createDocumentVersion } from "@/lib/audit";
 
 export async function GET(req: NextRequest) {
@@ -12,6 +12,22 @@ export async function GET(req: NextRequest) {
   const versionsParam = req.nextUrl.searchParams.get("versions");
   if (versionsParam) {
     const [entityType, entityId] = versionsParam.split(":");
+    // Verify record belongs to active companyId before disclosing version history
+    let ownsRecord = false;
+    if (entityType === "BILLING_DOC") {
+      const rec = await prisma.billingDocument.findUnique({ where: { id: entityId } });
+      ownsRecord = Boolean(rec && rec.companyId === companyId);
+    } else if (entityType === "WORK_ORDER") {
+      const rec = await prisma.workOrder.findUnique({ where: { id: entityId } });
+      ownsRecord = Boolean(rec && rec.companyId === companyId);
+    } else if (entityType === "QUOTATION") {
+      const rec = await prisma.quotation.findUnique({ where: { id: entityId } });
+      ownsRecord = Boolean(rec && rec.companyId === companyId);
+    }
+    if (!ownsRecord) {
+      return NextResponse.json({ error: "Document not found in active company" }, { status: 404 });
+    }
+
     const [versions, logs] = await Promise.all([
       prisma.documentVersion.findMany({
         where: { entityType, entityId },
@@ -49,17 +65,25 @@ export async function POST(req: NextRequest) {
   const user = await getSessionUser();
   if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
+  const denied = requireRole(user, FINANCE_ROLES, "create or modify billing documents");
+  if (denied) return denied;
+
   const companyId = await getActiveCompanyId(user);
   const body = await req.json();
   const { action } = body;
 
   try {
     if (action === "CREATE_BILL" || action === "UPDATE_BILL") {
-      const company = await prisma.company.findUnique({ where: { id: companyId } });
-      const client = await prisma.client.findUnique({ where: { id: body.clientId } });
-      const site = await prisma.site.findUnique({ where: { id: body.siteId } });
+      const [company, client, site] = await Promise.all([
+        prisma.company.findUnique({ where: { id: companyId } }),
+        prisma.client.findUnique({ where: { id: body.clientId } }),
+        prisma.site.findUnique({ where: { id: body.siteId } }),
+      ]);
       if (!company || !client || !site) {
         return NextResponse.json({ error: "Company, Client, and Site are required" }, { status: 400 });
+      }
+      if (client.companyId !== companyId || site.companyId !== companyId) {
+        return NextResponse.json({ error: "Client or Site does not belong to active company" }, { status: 403 });
       }
 
       const docCategory: string = body.docCategory || "GST_INVOICE";
@@ -75,6 +99,10 @@ export async function POST(req: NextRequest) {
         amount?: number;
       }> = body.items || [];
 
+      if (items.length === 0) {
+        return NextResponse.json({ error: "At least one line item is required" }, { status: 400 });
+      }
+
       const isWithoutGst = docCategory === "WITHOUT_GST";
       const isIntraState = company.stateCode === client.stateCode;
 
@@ -84,7 +112,12 @@ export async function POST(req: NextRequest) {
       let igst = 0;
 
       for (const it of items) {
-        const lineAmt = Number((Number(it.qty) * Number(it.rate)).toFixed(2));
+        const qty = Number(it.qty);
+        const rate = Number(it.rate);
+        if (qty < 0 || rate < 0) {
+          return NextResponse.json({ error: "Item quantity and rate must be non-negative" }, { status: 400 });
+        }
+        const lineAmt = Number((qty * rate).toFixed(2));
         taxableSubtotal += lineAmt;
         const rateGst = isWithoutGst ? 0 : Number(it.gstRate ?? 18);
         const gstAmt = (lineAmt * rateGst) / 100;
@@ -102,8 +135,14 @@ export async function POST(req: NextRequest) {
       igst = Number(igst.toFixed(2));
       const grossTotal = Number((taxableSubtotal + cgst + sgst + igst).toFixed(2));
 
-      // Strict Credit Note (CN) validation & invoice deduction!
+      // Strict Credit Note (CN) validation & invoice deduction
       if (docCategory === "CN") {
+        if (action === "UPDATE_BILL") {
+          return NextResponse.json(
+            { error: "Credit Notes cannot be edited after deduction; issue a Debit Note instead." },
+            { status: 400 }
+          );
+        }
         if (!body.linkedInvoiceId) {
           return NextResponse.json(
             { error: "Credit Note (CN) can ONLY be generated against an already issued Invoice." },
@@ -113,7 +152,12 @@ export async function POST(req: NextRequest) {
         const targetInvoice = await prisma.billingDocument.findUnique({
           where: { id: body.linkedInvoiceId },
         });
-        if (!targetInvoice || targetInvoice.docCategory === "CN" || targetInvoice.docCategory === "PI") {
+        if (
+          !targetInvoice ||
+          targetInvoice.companyId !== companyId ||
+          targetInvoice.docCategory === "CN" ||
+          targetInvoice.docCategory === "PI"
+        ) {
           return NextResponse.json(
             { error: "Invalid target invoice selected for Credit Note." },
             { status: 400 }
@@ -121,9 +165,16 @@ export async function POST(req: NextRequest) {
         }
 
         const updatedMath = applyCreditNoteMath(targetInvoice, grossTotal);
-        const count = await prisma.billingDocument.count({ where: { companyId, docCategory: "CN" } });
+        const existingCns = await prisma.billingDocument.findMany({
+          where: { companyId, docCategory: "CN" },
+          select: { docNo: true },
+        });
         const docNo =
-          body.docNo || `${company.cnPrefix}${String(count + 1).padStart(3, "0")}`;
+          body.docNo ||
+          nextSequenceNumber(
+            company.cnPrefix,
+            existingCns.map((d: { docNo: string }) => d.docNo)
+          );
 
         const cnDoc = await prisma.$transaction(async (tx) => {
           const createdCn = await tx.billingDocument.create({
@@ -185,9 +236,12 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ record: cnDoc });
       }
 
-      // Standard Invoice / PI / TI / RA / BOQ / TA / DN
-      const tdsPercent = Number(body.tdsPercent ?? (isWithoutGst || docCategory === "DN" ? 0 : client.defaultTdsPercent));
-      const retentionPercent = Number(body.retentionPercent ?? (docCategory === "DN" || isWithoutGst ? 0 : site.retentionPercent));
+      const tdsPercent = Number(
+        body.tdsPercent ?? (isWithoutGst || docCategory === "DN" ? 0 : client.defaultTdsPercent)
+      );
+      const retentionPercent = Number(
+        body.retentionPercent ?? (docCategory === "DN" || isWithoutGst ? 0 : site.retentionPercent)
+      );
       const tdsDeducted = Number(((taxableSubtotal * tdsPercent) / 100).toFixed(2));
       const retentionHeld = Number(((taxableSubtotal * retentionPercent) / 100).toFixed(2));
       const balanceOutstanding = Number(
@@ -196,9 +250,17 @@ export async function POST(req: NextRequest) {
 
       if (action === "UPDATE_BILL" && body.id) {
         const existing = await prisma.billingDocument.findUnique({ where: { id: body.id } });
-        if (!existing) return NextResponse.json({ error: "Document not found" }, { status: 404 });
-        const nextVer = existing.currentVersion + 1;
+        if (!existing || existing.companyId !== companyId) {
+          return NextResponse.json({ error: "Document not found in active company" }, { status: 404 });
+        }
+        if (existing.docCategory === "CN" || existing.status === "CONVERTED") {
+          return NextResponse.json(
+            { error: `Cannot edit ${existing.docCategory} with status ${existing.status}.` },
+            { status: 400 }
+          );
+        }
 
+        const nextVer = existing.currentVersion + 1;
         const netEffective = Number(Math.max(0, grossTotal - existing.cnAppliedDeduction).toFixed(2));
         const newBal = Number(
           Math.max(0, netEffective - tdsDeducted - retentionHeld - existing.amountCollected).toFixed(2)
@@ -256,9 +318,16 @@ export async function POST(req: NextRequest) {
         TA_BILL: "CE/TA/26-27/",
         DN: company.dnPrefix,
       };
-      const count = await prisma.billingDocument.count({ where: { companyId, docCategory } });
+      const existingDocs = await prisma.billingDocument.findMany({
+        where: { companyId, docCategory },
+        select: { docNo: true },
+      });
       const docNo =
-        body.docNo || `${prefixMap[docCategory] || company.tiPrefix}${String(count + 1).padStart(3, "0")}`;
+        body.docNo ||
+        nextSequenceNumber(
+          prefixMap[docCategory] || company.tiPrefix,
+          existingDocs.map((d: { docNo: string }) => d.docNo)
+        );
 
       const created = await prisma.billingDocument.create({
         data: {
@@ -314,46 +383,58 @@ export async function POST(req: NextRequest) {
 
     if (action === "CONVERT_PI_TO_TI") {
       const pi = await prisma.billingDocument.findUnique({ where: { id: body.id } });
-      if (!pi || pi.docCategory !== "PI") {
-        return NextResponse.json({ error: "Proforma Invoice not found" }, { status: 404 });
+      if (!pi || pi.companyId !== companyId || pi.docCategory !== "PI") {
+        return NextResponse.json({ error: "Proforma Invoice not found in active company" }, { status: 404 });
+      }
+      if (pi.status === "CONVERTED") {
+        return NextResponse.json({ error: "Proforma Invoice already converted to Tax Invoice" }, { status: 400 });
       }
       const company = await prisma.company.findUnique({ where: { id: companyId } });
-      const count = await prisma.billingDocument.count({ where: { companyId, docCategory: "TI" } });
-      const tiNo = `${company?.tiPrefix || "CE/TI/26-27/"}${String(count + 1).padStart(3, "0")}`;
-
-      const ti = await prisma.billingDocument.create({
-        data: {
-          companyId,
-          clientId: pi.clientId,
-          siteId: pi.siteId,
-          workOrderId: pi.workOrderId,
-          docCategory: "TI",
-          docNo: tiNo,
-          docDate: new Date().toISOString().slice(0, 10),
-          dueDate: pi.dueDate,
-          currentVersion: 1,
-          linkedInvoiceId: pi.id,
-          itemsJson: pi.itemsJson,
-          taxableSubtotal: pi.taxableSubtotal,
-          cgst: pi.cgst,
-          sgst: pi.sgst,
-          igst: pi.igst,
-          grossTotal: pi.grossTotal,
-          netEffectiveValue: pi.grossTotal,
-          tdsPercent: pi.tdsPercent,
-          tdsDeducted: pi.tdsDeducted,
-          retentionPercent: pi.retentionPercent,
-          retentionHeld: pi.retentionHeld,
-          balanceOutstanding: pi.balanceOutstanding,
-          status: "ISSUED",
-          notes: `Converted from ${pi.docNo}`,
-          createdById: user.id,
-        },
+      const existingTis = await prisma.billingDocument.findMany({
+        where: { companyId, docCategory: "TI" },
+        select: { docNo: true },
       });
+      const tiNo = nextSequenceNumber(
+        company?.tiPrefix || "CE/TI/26-27/",
+        existingTis.map((d: { docNo: string }) => d.docNo)
+      );
 
-      await prisma.billingDocument.update({
-        where: { id: pi.id },
-        data: { status: "CONVERTED", updatedById: user.id },
+      const ti = await prisma.$transaction(async (tx) => {
+        const createdTi = await tx.billingDocument.create({
+          data: {
+            companyId,
+            clientId: pi.clientId,
+            siteId: pi.siteId,
+            workOrderId: pi.workOrderId,
+            docCategory: "TI",
+            docNo: tiNo,
+            docDate: new Date().toISOString().slice(0, 10),
+            dueDate: pi.dueDate,
+            currentVersion: 1,
+            linkedInvoiceId: pi.id,
+            itemsJson: pi.itemsJson,
+            taxableSubtotal: pi.taxableSubtotal,
+            cgst: pi.cgst,
+            sgst: pi.sgst,
+            igst: pi.igst,
+            grossTotal: pi.grossTotal,
+            netEffectiveValue: pi.grossTotal,
+            tdsPercent: pi.tdsPercent,
+            tdsDeducted: pi.tdsDeducted,
+            retentionPercent: pi.retentionPercent,
+            retentionHeld: pi.retentionHeld,
+            balanceOutstanding: pi.balanceOutstanding,
+            status: "ISSUED",
+            notes: `Converted from ${pi.docNo}`,
+            createdById: user.id,
+          },
+        });
+
+        await tx.billingDocument.update({
+          where: { id: pi.id },
+          data: { status: "CONVERTED", updatedById: user.id },
+        });
+        return createdTi;
       });
 
       await createDocumentVersion({

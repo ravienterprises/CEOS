@@ -1,6 +1,13 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
-import { getSessionUser, getActiveCompanyId, hashPassword } from "@/lib/auth";
+import {
+  getSessionUser,
+  getActiveCompanyId,
+  hashPassword,
+  requireRole,
+  MANAGEMENT_ROLES,
+  OPS_ROLES,
+} from "@/lib/auth";
 import { createAuditLog } from "@/lib/audit";
 
 export async function GET(req: NextRequest) {
@@ -73,6 +80,9 @@ export async function POST(req: NextRequest) {
 
   try {
     if (entity === "COMPANY") {
+      const denied = requireRole(user, ["ADMIN"], "create company profiles");
+      if (denied) return denied;
+
       const created = await prisma.company.create({
         data: {
           code: data.code,
@@ -102,6 +112,9 @@ export async function POST(req: NextRequest) {
     }
 
     if (entity === "CLIENT") {
+      const denied = requireRole(user, MANAGEMENT_ROLES, "create clients");
+      if (denied) return denied;
+
       const created = await prisma.client.create({
         data: {
           companyId,
@@ -129,6 +142,14 @@ export async function POST(req: NextRequest) {
     }
 
     if (entity === "SITE") {
+      const denied = requireRole(user, MANAGEMENT_ROLES, "create sites");
+      if (denied) return denied;
+
+      const client = await prisma.client.findUnique({ where: { id: data.clientId } });
+      if (!client || client.companyId !== companyId) {
+        return NextResponse.json({ error: "Client not found in active company" }, { status: 404 });
+      }
+
       const created = await prisma.site.create({
         data: {
           companyId,
@@ -154,6 +175,9 @@ export async function POST(req: NextRequest) {
     }
 
     if (entity === "VENDOR") {
+      const denied = requireRole(user, MANAGEMENT_ROLES, "create vendors");
+      if (denied) return denied;
+
       const created = await prisma.vendor.create({
         data: {
           companyId,
@@ -183,6 +207,9 @@ export async function POST(req: NextRequest) {
     }
 
     if (entity === "WORKER") {
+      const denied = requireRole(user, MANAGEMENT_ROLES, "onboard workers");
+      if (denied) return denied;
+
       const created = await prisma.worker.create({
         data: {
           companyId,
@@ -219,6 +246,9 @@ export async function POST(req: NextRequest) {
     }
 
     if (entity === "MACHINE") {
+      const denied = requireRole(user, MANAGEMENT_ROLES, "add machinery");
+      if (denied) return denied;
+
       const created = await prisma.machine.create({
         data: {
           companyId,
@@ -243,9 +273,9 @@ export async function POST(req: NextRequest) {
     }
 
     if (entity === "USER") {
-      if (user.role !== "ADMIN") {
-        return NextResponse.json({ error: "Only Admin can create users" }, { status: 403 });
-      }
+      const denied = requireRole(user, ["ADMIN"], "create users");
+      if (denied) return denied;
+
       const passwordHash = await hashPassword(data.password || "ceos123");
       const created = await prisma.user.create({
         data: {
@@ -277,6 +307,9 @@ export async function POST(req: NextRequest) {
     }
 
     if (entity === "CIRCULAR") {
+      const denied = requireRole(user, OPS_ROLES, "publish circulars");
+      if (denied) return denied;
+
       const created = await prisma.circular.create({
         data: {
           companyId,
@@ -301,11 +334,20 @@ export async function PATCH(req: NextRequest) {
   const user = await getSessionUser();
   if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
+  const companyId = await getActiveCompanyId(user);
   const body = await req.json();
   const { entity, id, data } = body;
 
   try {
     if (entity === "WORKER") {
+      const denied = requireRole(user, MANAGEMENT_ROLES, "update worker records");
+      if (denied) return denied;
+
+      const existing = await prisma.worker.findUnique({ where: { id } });
+      if (!existing || existing.companyId !== companyId) {
+        return NextResponse.json({ error: "Worker not found in active company" }, { status: 404 });
+      }
+
       const updated = await prisma.worker.update({
         where: { id },
         data: {
@@ -334,6 +376,14 @@ export async function PATCH(req: NextRequest) {
     }
 
     if (entity === "COMPANY") {
+      const denied = requireRole(user, ["ADMIN"], "update company profiles");
+      if (denied) return denied;
+
+      const existing = await prisma.company.findUnique({ where: { id } });
+      if (!existing) {
+        return NextResponse.json({ error: "Company not found" }, { status: 404 });
+      }
+
       const updated = await prisma.company.update({
         where: { id },
         data: {

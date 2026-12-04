@@ -7,6 +7,7 @@ import {
   calcDiamondSegments,
   calcRe500Consumption,
   calcSiteProfitability,
+  nextSequenceNumber,
 } from "../domain";
 
 describe("CEOS Domain Business Rules", () => {
@@ -116,5 +117,12 @@ describe("CEOS Domain Business Rules", () => {
     });
     expect(loss.netProfit).toBe(-10000);
     expect(loss.isProfitable).toBe(false);
+  });
+
+  it("generates collision-safe sequential document numbers", () => {
+    expect(nextSequenceNumber("CE/TI/26-27/", [])).toBe("CE/TI/26-27/001");
+    expect(
+      nextSequenceNumber("CE/TI/26-27/", ["CE/TI/26-27/001", "CE/TI/26-27/004"])
+    ).toBe("CE/TI/26-27/005");
   });
 });

@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
-import { getSessionUser, getActiveCompanyId } from "@/lib/auth";
+import { getSessionUser, getActiveCompanyId, requireRole, OPS_ROLES } from "@/lib/auth";
 import { computeShiftFactor } from "@/lib/domain";
 import { createAuditLog } from "@/lib/audit";
 
@@ -80,7 +80,6 @@ export async function GET(req: NextRequest) {
     }),
   ]);
 
-  // Build Monthly Schedule Matrix (days 1..31 per worker)
   const monthlyMatrix = workers.map((w) => {
     const days: Record<
       number,
@@ -128,7 +127,6 @@ export async function GET(req: NextRequest) {
     };
   });
 
-  // Build Advances Matrix (days 1..31 per worker)
   const advancesMatrix = workers.map((w) => {
     const days: Record<number, number> = {};
     let totalAdvance = 0;
@@ -175,6 +173,21 @@ export async function POST(req: NextRequest) {
 
   try {
     if (action === "SUBMIT_OPERATOR_INPUT") {
+      if (user.role === "OPERATOR" && user.linkedWorkerId && body.workerId !== user.linkedWorkerId) {
+        return NextResponse.json(
+          { error: "Operators can only submit GPS inputs for their own profile." },
+          { status: 403 }
+        );
+      }
+
+      const [worker, site] = await Promise.all([
+        prisma.worker.findUnique({ where: { id: body.workerId } }),
+        prisma.site.findUnique({ where: { id: body.siteId } }),
+      ]);
+      if (!worker || worker.companyId !== companyId || !site || site.companyId !== companyId) {
+        return NextResponse.json({ error: "Worker or site not found in active company" }, { status: 404 });
+      }
+
       const created = await prisma.operatorInputSubmission.create({
         data: {
           companyId,
@@ -204,53 +217,72 @@ export async function POST(req: NextRequest) {
     }
 
     if (action === "APPROVE_OPERATOR_INPUT" || action === "REJECT_OPERATOR_INPUT") {
-      const status = action === "APPROVE_OPERATOR_INPUT" ? "APPROVED" : "REJECTED";
-      const sub = await prisma.operatorInputSubmission.update({
-        where: { id: body.id },
-        data: {
-          approvalStatus: status,
-          approvedById: user.id,
-          approvedByName: user.name,
-          approvedAt: new Date(),
-        },
-      });
+      const denied = requireRole(user, OPS_ROLES, "approve or reject operator GPS inputs");
+      if (denied) return denied;
 
-      if (status === "APPROVED") {
-        const endT = sub.logoutTime || "18:00";
-        const factor = computeShiftFactor(sub.loginTime, endT, "PRESENT");
-        const entry = await prisma.dailyScheduleEntry.create({
-          data: {
-            companyId,
-            date: sub.date,
-            workerId: sub.workerId,
-            siteId: sub.siteId,
-            workOrderId: sub.workOrderId,
-            shiftSlot: "SHIFT_1",
-            attendance: "PRESENT",
-            startTime: sub.loginTime,
-            endTime: endT,
-            shiftFactor: factor,
-            typeOfWork: sub.workType,
-            workStatus: "WORK_STARTED",
-            logisticsStatus: "SEND_TO_SITE",
-            remarks: `Approved from GPS Photo (${sub.loginAddress || sub.loginGpsLatLng || ""})`,
-            sourceSubmissionId: sub.id,
-            createdById: user.id,
-          },
-        });
-        await prisma.dailyWorkDone.create({
-          data: {
-            companyId,
-            scheduleEntryId: entry.id,
-            date: sub.date,
-            siteId: sub.siteId,
-            workOrderId: sub.workOrderId,
-            operatorId: sub.workerId,
-            typeOfWork: sub.workType,
-            isSavedToSummary: false,
-          },
-        });
+      const existing = await prisma.operatorInputSubmission.findUnique({
+        where: { id: body.id },
+      });
+      if (!existing || existing.companyId !== companyId) {
+        return NextResponse.json({ error: "Submission not found in active company" }, { status: 404 });
       }
+      if (existing.approvalStatus !== "PENDING") {
+        return NextResponse.json(
+          { error: `Submission already ${existing.approvalStatus}` },
+          { status: 400 }
+        );
+      }
+
+      const status = action === "APPROVE_OPERATOR_INPUT" ? "APPROVED" : "REJECTED";
+      const sub = await prisma.$transaction(async (tx) => {
+        const updatedSub = await tx.operatorInputSubmission.update({
+          where: { id: existing.id },
+          data: {
+            approvalStatus: status,
+            approvedById: user.id,
+            approvedByName: user.name,
+            approvedAt: new Date(),
+          },
+        });
+
+        if (status === "APPROVED") {
+          const endT = updatedSub.logoutTime || "18:00";
+          const factor = computeShiftFactor(updatedSub.loginTime, endT, "PRESENT");
+          const entry = await tx.dailyScheduleEntry.create({
+            data: {
+              companyId,
+              date: updatedSub.date,
+              workerId: updatedSub.workerId,
+              siteId: updatedSub.siteId,
+              workOrderId: updatedSub.workOrderId,
+              shiftSlot: "SHIFT_1",
+              attendance: "PRESENT",
+              startTime: updatedSub.loginTime,
+              endTime: endT,
+              shiftFactor: factor,
+              typeOfWork: updatedSub.workType,
+              workStatus: "WORK_STARTED",
+              logisticsStatus: "SEND_TO_SITE",
+              remarks: `Approved from GPS Photo (${updatedSub.loginAddress || updatedSub.loginGpsLatLng || ""})`,
+              sourceSubmissionId: updatedSub.id,
+              createdById: user.id,
+            },
+          });
+          await tx.dailyWorkDone.create({
+            data: {
+              companyId,
+              scheduleEntryId: entry.id,
+              date: updatedSub.date,
+              siteId: updatedSub.siteId,
+              workOrderId: updatedSub.workOrderId,
+              operatorId: updatedSub.workerId,
+              typeOfWork: updatedSub.workType,
+              isSavedToSummary: false,
+            },
+          });
+        }
+        return updatedSub;
+      });
 
       await createAuditLog({
         entityType: "OPERATOR_INPUT",
@@ -263,14 +295,22 @@ export async function POST(req: NextRequest) {
     }
 
     if (action === "UPSERT_SCHEDULE_ENTRY") {
+      const denied = requireRole(user, OPS_ROLES, "manage schedule entries");
+      if (denied) return denied;
+
       const startTime = body.startTime || "09:00";
       const endTime = body.endTime || "18:00";
       const attendance = body.attendance || "PRESENT";
       const shiftFactor = computeShiftFactor(startTime, endTime, attendance);
 
       if (body.id) {
+        const existing = await prisma.dailyScheduleEntry.findUnique({ where: { id: body.id } });
+        if (!existing || existing.companyId !== companyId) {
+          return NextResponse.json({ error: "Schedule entry not found in active company" }, { status: 404 });
+        }
+
         const updated = await prisma.dailyScheduleEntry.update({
-          where: { id: body.id },
+          where: { id: existing.id },
           data: {
             siteId: body.siteId,
             workOrderId: body.workOrderId || null,
@@ -299,45 +339,55 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ record: updated });
       }
 
-      const created = await prisma.dailyScheduleEntry.create({
-        data: {
-          companyId,
-          date: body.date,
-          workerId: body.workerId,
-          siteId: body.siteId,
-          workOrderId: body.workOrderId || null,
-          shiftSlot: body.shiftSlot || "SHIFT_1",
-          attendance,
-          startTime,
-          endTime,
-          shiftFactor,
-          typeOfWork: body.typeOfWork || "Core Cutting",
-          workFormatJson: JSON.stringify(body.workFormat || {}),
-          additionalCost: Number(body.additionalCost || 0),
-          workStatus: body.workStatus || "WORK_STARTED",
-          logisticsStatus: body.logisticsStatus || "SEND_TO_SITE",
-          challanJmrRef: body.challanJmrRef || null,
-          remarks: body.remarks || null,
-          createdById: user.id,
-        },
-      });
+      const [worker, site] = await Promise.all([
+        prisma.worker.findUnique({ where: { id: body.workerId } }),
+        prisma.site.findUnique({ where: { id: body.siteId } }),
+      ]);
+      if (!worker || worker.companyId !== companyId || !site || site.companyId !== companyId) {
+        return NextResponse.json({ error: "Worker or site not found in active company" }, { status: 404 });
+      }
 
-      // Automatically queue for Daily Work Done capture if present/half-day
-      if (attendance !== "ABSENT") {
-        await prisma.dailyWorkDone.create({
+      const created = await prisma.$transaction(async (tx) => {
+        const entry = await tx.dailyScheduleEntry.create({
           data: {
             companyId,
-            scheduleEntryId: created.id,
-            date: created.date,
-            siteId: created.siteId,
-            workOrderId: created.workOrderId,
-            operatorId: created.workerId,
-            typeOfWork: created.typeOfWork,
-            challanJmrNo: created.challanJmrRef,
-            isSavedToSummary: false,
+            date: body.date,
+            workerId: body.workerId,
+            siteId: body.siteId,
+            workOrderId: body.workOrderId || null,
+            shiftSlot: body.shiftSlot || "SHIFT_1",
+            attendance,
+            startTime,
+            endTime,
+            shiftFactor,
+            typeOfWork: body.typeOfWork || "Core Cutting",
+            workFormatJson: JSON.stringify(body.workFormat || {}),
+            additionalCost: Number(body.additionalCost || 0),
+            workStatus: body.workStatus || "WORK_STARTED",
+            logisticsStatus: body.logisticsStatus || "SEND_TO_SITE",
+            challanJmrRef: body.challanJmrRef || null,
+            remarks: body.remarks || null,
+            createdById: user.id,
           },
         });
-      }
+
+        if (attendance !== "ABSENT") {
+          await tx.dailyWorkDone.create({
+            data: {
+              companyId,
+              scheduleEntryId: entry.id,
+              date: entry.date,
+              siteId: entry.siteId,
+              workOrderId: entry.workOrderId,
+              operatorId: entry.workerId,
+              typeOfWork: entry.typeOfWork,
+              challanJmrNo: entry.challanJmrRef,
+              isSavedToSummary: false,
+            },
+          });
+        }
+        return entry;
+      });
 
       await createAuditLog({
         entityType: "SCHEDULE",
@@ -350,26 +400,45 @@ export async function POST(req: NextRequest) {
     }
 
     if (action === "DELETE_SCHEDULE_ENTRY") {
-      await prisma.dailyScheduleEntry.delete({ where: { id: body.id } });
+      const denied = requireRole(user, OPS_ROLES, "delete schedule entries");
+      if (denied) return denied;
+
+      const existing = await prisma.dailyScheduleEntry.findUnique({ where: { id: body.id } });
+      if (!existing || existing.companyId !== companyId) {
+        return NextResponse.json({ error: "Schedule entry not found in active company" }, { status: 404 });
+      }
+
+      await prisma.dailyScheduleEntry.delete({ where: { id: existing.id } });
       await createAuditLog({
         entityType: "SCHEDULE",
-        entityId: body.id,
+        entityId: existing.id,
         action: "DELETE",
-        summary: `Removed schedule entry ${body.id}`,
+        summary: `Removed schedule entry ${existing.id}`,
         user,
       });
       return NextResponse.json({ ok: true });
     }
 
     if (action === "SAVE_DAILY_WORK_DONE") {
+      const denied = requireRole(user, OPS_ROLES, "save daily work done");
+      if (denied) return denied;
+
       const qty = Number(body.quantityDone || 0);
       const rate = Number(body.rateApplied || 0);
+      if (qty < 0 || rate < 0) {
+        return NextResponse.json({ error: "Quantity and rate must be non-negative" }, { status: 400 });
+      }
       const computedRevenue = Number((qty * rate).toFixed(2));
 
       let saved;
       if (body.id) {
+        const existing = await prisma.dailyWorkDone.findUnique({ where: { id: body.id } });
+        if (!existing || existing.companyId !== companyId) {
+          return NextResponse.json({ error: "Work done item not found in active company" }, { status: 404 });
+        }
+
         saved = await prisma.dailyWorkDone.update({
-          where: { id: body.id },
+          where: { id: existing.id },
           data: {
             pairedHelperIdsJson: JSON.stringify(body.pairedHelperIds || []),
             typeOfWork: body.typeOfWork,
@@ -381,7 +450,7 @@ export async function POST(req: NextRequest) {
             machineId: body.machineId || null,
             challanJmrNo: body.challanJmrNo || null,
             remarks: body.remarks || null,
-            isSavedToSummary: true, // Vanishes from Daily Work Done queue & moves to Work Done Summary by Date!
+            isSavedToSummary: true,
             savedAt: new Date(),
             savedById: user.id,
             savedByName: user.name,
@@ -424,39 +493,49 @@ export async function POST(req: NextRequest) {
     }
 
     if (action === "CREATE_ADVANCE") {
+      const amount = Number(body.amount);
+      if (!Number.isFinite(amount) || amount <= 0) {
+        return NextResponse.json({ error: "Advance amount must be greater than zero." }, { status: 400 });
+      }
+
       const worker = await prisma.worker.findUnique({ where: { id: body.workerId } });
-      if (!worker) return NextResponse.json({ error: "Worker not found" }, { status: 404 });
+      if (!worker || worker.companyId !== companyId) {
+        return NextResponse.json({ error: "Worker not found in active company" }, { status: 404 });
+      }
 
-      const adv = await prisma.workerAdvance.create({
-        data: {
-          companyId,
-          workerId: body.workerId,
-          siteId: body.siteId || null,
-          date: body.date,
-          amount: Number(body.amount),
-          paymentMode: body.paymentMode || "CASH",
-          reason: body.reason || "Site Advance",
-          approvalStatus: "PENDING_ADMIN",
-          paidStatus: "UNPAID",
-          recordedById: user.id,
-        },
-      });
+      const adv = await prisma.$transaction(async (tx) => {
+        const createdAdv = await tx.workerAdvance.create({
+          data: {
+            companyId,
+            workerId: body.workerId,
+            siteId: body.siteId || null,
+            date: body.date,
+            amount,
+            paymentMode: body.paymentMode || "CASH",
+            reason: body.reason || "Site Advance",
+            approvalStatus: "PENDING_ADMIN",
+            paidStatus: "UNPAID",
+            recordedById: user.id,
+          },
+        });
 
-      await prisma.payableRequest.create({
-        data: {
-          companyId,
-          payableType: "SALARY_ADVANCE",
-          referenceId: adv.id,
-          referenceNo: `ADV-${adv.date}`,
-          partyName: worker.fullName,
-          siteId: body.siteId || null,
-          amount: adv.amount,
-          dueDate: adv.date,
-          description: `Operator Advance: ${adv.reason || "Site Expense"}`,
-          approvalStatus: "PENDING_ADMIN",
-          paymentStatus: "LOCKED_UNTIL_APPROVED",
-          createdById: user.id,
-        },
+        await tx.payableRequest.create({
+          data: {
+            companyId,
+            payableType: "SALARY_ADVANCE",
+            referenceId: createdAdv.id,
+            referenceNo: `ADV-${createdAdv.date}`,
+            partyName: worker.fullName,
+            siteId: body.siteId || null,
+            amount: createdAdv.amount,
+            dueDate: createdAdv.date,
+            description: `Operator Advance: ${createdAdv.reason || "Site Expense"}`,
+            approvalStatus: "PENDING_ADMIN",
+            paymentStatus: "LOCKED_UNTIL_APPROVED",
+            createdById: user.id,
+          },
+        });
+        return createdAdv;
       });
 
       await createAuditLog({

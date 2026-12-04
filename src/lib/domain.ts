@@ -253,6 +253,26 @@ export function formatINR(amount: number): string {
   }).format(amount || 0);
 }
 
+/**
+ * Generates collision-safe sequential document numbers from existing numbers
+ * (e.g. ["CE/TI/26-27/001", "CE/TI/26-27/004"] -> "CE/TI/26-27/005").
+ */
+export function nextSequenceNumber(
+  prefix: string,
+  existingNumbers: string[],
+  padLength = 3
+): string {
+  let maxSeq = 0;
+  for (const num of existingNumbers) {
+    const match = num.match(/(\d+)$/);
+    if (match) {
+      const val = Number(match[1]);
+      if (val > maxSeq) maxSeq = val;
+    }
+  }
+  return `${prefix}${String(maxSeq + 1).padStart(padLength, "0")}`;
+}
+
 export const WORK_FORMAT_TEMPLATES: Record<string, string[]> = {
   "Core Cutting": ["Diameter (mm)", "Depth (mm)", "No. of Cores", "Diamond Segments Used"],
   Hilti: ["Rebar Dia (mm)", "Hole Dia (mm)", "Depth (mm)", "Anchors (Nos)", "RE500 Tubes Used"],
