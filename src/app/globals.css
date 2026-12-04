@@ -1,0 +1,151 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --ceos-navy: #14213D;
+  --ceos-navy-deep: #0E172B;
+  --ceos-navy-elevated: #1C2D52;
+  --ceos-cream: #F4EDE0;
+  --ceos-cream-soft: #FAF6EE;
+  --ceos-cream-muted: #E6DAC4;
+  --ceos-coral: #FF685B;
+  --ceos-coral-deep: #D94336;
+}
+
+@layer base {
+  body {
+    background-color: #14213D;
+    color: #F4EDE0;
+    font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+
+  input,
+  select,
+  textarea {
+    background-color: #FAF6EE;
+    color: #14213D;
+    border-color: #D2C5AD;
+  }
+
+  input:focus,
+  select:focus,
+  textarea:focus {
+    outline: none;
+    border-color: #FF685B !important;
+    box-shadow: 0 0 0 2px rgba(255, 104, 91, 0.22);
+  }
+}
+
+/* Global 60% (#14213D) / 30% (#F4EDE0) / 10% (#FF685B) theme harmonization */
+.bg-slate-50 {
+  background-color: #FAF5EB !important;
+  color: #14213D !important;
+}
+
+thead.bg-slate-50,
+thead tr.bg-slate-50 {
+  background-color: #14213D !important;
+  color: #F4EDE0 !important;
+}
+
+thead.bg-slate-50 th,
+thead tr.bg-slate-50 th {
+  color: #F4EDE0 !important;
+}
+
+.bg-white {
+  background-color: #F4EDE0 !important;
+  color: #14213D !important;
+}
+
+.bg-slate-950 {
+  background-color: #0E172B !important;
+  color: #F4EDE0 !important;
+}
+
+.bg-slate-900 {
+  background-color: #14213D !important;
+  color: #F4EDE0 !important;
+}
+
+.bg-slate-100 {
+  background-color: #E8DEC9 !important;
+  color: #14213D !important;
+}
+
+.border-slate-200,
+.border-slate-300,
+.border-slate-100 {
+  border-color: #D5C8B1 !important;
+}
+
+.text-slate-900,
+.text-slate-800 {
+  color: #14213D !important;
+}
+
+.text-slate-700,
+.text-slate-600 {
+  color: #2B3B5C !important;
+}
+
+.text-slate-500 {
+  color: #4E5E7E !important;
+}
+
+/* 10% Coral accent mapping */
+.bg-amber-500 {
+  background-color: #FF685B !important;
+  color: #14213D !important;
+}
+
+.hover\:bg-amber-400:hover {
+  background-color: #FF7F73 !important;
+}
+
+.bg-amber-100 {
+  background-color: rgba(255, 104, 91, 0.18) !important;
+}
+
+.bg-amber-50,
+.bg-amber-50\/70 {
+  background-color: #FAF1E6 !important;
+}
+
+.border-amber-200,
+.border-amber-300 {
+  border-color: rgba(255, 104, 91, 0.48) !important;
+}
+
+.text-amber-400,
+.text-amber-500 {
+  color: #FF685B !important;
+}
+
+.text-amber-700,
+.text-amber-800,
+.text-amber-900,
+.text-amber-950 {
+  color: #C93B2F !important;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+@media print {
+  .no-print {
+    display: none !important;
+  }
+  body {
+    background: #ffffff !important;
+    color: #14213D !important;
+  }
+  .print-sheet {
+    box-shadow: none !important;
+    border: none !important;
+    margin: 0 !important;
+    padding: 0 !important;
+  }
+}

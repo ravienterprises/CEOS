@@ -1,0 +1,11 @@
+node_modules
+_old_nm
+.next
+.env
+.env.local
+ceos.db
+ceos.db-journal
+prisma/ceos.db
+prisma/ceos.db-journal
+desktop.ini
+tsconfig.tsbuildinfo

@@ -1,0 +1,658 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model Company {
+  id         String   @id @default(cuid())
+  code       String   @unique
+  name       String
+  tradeName  String?
+  gstin      String?
+  pan        String?
+  tan        String?
+  stateCode  String   @default("27")
+  address    String?
+  phone      String?
+  email      String?
+  bankName   String?
+  accountNo  String?
+  ifsc       String?
+  branch     String?
+  piPrefix   String   @default("CE/PI/26-27/")
+  tiPrefix   String   @default("CE/TI/26-27/")
+  cnPrefix   String   @default("CE/CN/26-27/")
+  dnPrefix   String   @default("CE/DN/26-27/")
+  woPrefix   String   @default("CE/WO/26-27/")
+  dcPrefix   String   @default("CE/DC/26-27/")
+  isActive   Boolean  @default(true)
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  clients         Client[]
+  sites           Site[]
+  vendors         Vendor[]
+  workers         Worker[]
+  machines        Machine[]
+  products        Product[]
+  circulars       Circular[]
+  workOrders      WorkOrder[]
+  quotations      Quotation[]
+  billingDocs     BillingDocument[]
+  purchaseBills   PurchaseBill[]
+  deliveryChallans DeliveryChallan[]
+  payableRequests PayableRequest[]
+}
+
+model User {
+  id               String   @id @default(cuid())
+  name             String
+  email            String   @unique
+  phone            String?
+  passwordHash     String
+  role             String   @default("ADMIN") // ADMIN | PROJECT_MANAGER | SITE_ENGINEER | ACCOUNTS | OPERATOR
+  linkedWorkerId   String?
+  defaultCompanyId String?
+  isActive         Boolean  @default(true)
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  pettyCashEntries PettyCashEntry[]
+}
+
+model Circular {
+  id            String   @id @default(cuid())
+  companyId     String
+  company       Company  @relation(fields: [companyId], references: [id])
+  title         String
+  message       String
+  priority      String   @default("NORMAL") // NORMAL | URGENT | INFO
+  publishedById String
+  publishedBy   String
+  expiresAt     String?
+  createdAt     DateTime @default(now())
+}
+
+model DocumentVersion {
+  id               String   @id @default(cuid())
+  entityType       String   // BILLING_DOC | QUOTATION | WORK_ORDER | VARIATION_SHEET
+  entityId         String
+  versionNo        Int
+  snapshotJson     String
+  changeNote       String?
+  variationSheetId String?
+  editedById       String
+  editedByName     String
+  createdAt        DateTime @default(now())
+
+  @@index([entityType, entityId])
+}
+
+model AuditLog {
+  id         String   @id @default(cuid())
+  entityType String
+  entityId   String
+  action     String   // CREATE | UPDATE | APPROVE | REJECT | AMEND | CN_APPLIED | PAY | DELETE
+  summary    String
+  diffJson   String?
+  userId     String
+  userName   String
+  createdAt  DateTime @default(now())
+
+  @@index([entityType, entityId])
+  @@index([createdAt])
+}
+
+model Client {
+  id                String   @id @default(cuid())
+  companyId         String
+  company           Company  @relation(fields: [companyId], references: [id])
+  name              String
+  gstin             String?
+  pan               String?
+  stateCode         String   @default("27")
+  billingAddress    String?
+  contactPerson     String?
+  phone             String?
+  email             String?
+  defaultTdsPercent Float    @default(2.0)
+  creditDays        Int      @default(30)
+  contactsJson      String   @default("[]")
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  sites       Site[]
+  workOrders  WorkOrder[]
+  quotations  Quotation[]
+  billingDocs BillingDocument[]
+}
+
+model Site {
+  id               String   @id @default(cuid())
+  companyId        String
+  company          Company  @relation(fields: [companyId], references: [id])
+  clientId         String
+  client           Client   @relation(fields: [clientId], references: [id])
+  code             String
+  name             String
+  location         String?
+  contactName      String?
+  contactPhone     String?
+  contactEmail     String?
+  retentionPercent Float    @default(5.0)
+  status           String   @default("ACTIVE") // ACTIVE | ON_HOLD | COMPLETED
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  workOrders  WorkOrder[]
+  schedules   DailyScheduleEntry[]
+  workDone    DailyWorkDone[]
+  billingDocs BillingDocument[]
+  challans    DeliveryChallan[]
+}
+
+model Vendor {
+  id               String   @id @default(cuid())
+  companyId        String
+  company          Company  @relation(fields: [companyId], references: [id])
+  name             String
+  gstin            String?
+  pan              String?
+  category         String   @default("SPARES") // SPARES | MACHINERY_TOOLS | CONSUMABLES | GENERAL
+  address          String?
+  contactPerson    String?
+  phone            String?
+  email            String?
+  bankName         String?
+  accountNo        String?
+  ifsc             String?
+  paymentTermsDays Int      @default(45)
+  contactsJson     String   @default("[]")
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  purchaseBills PurchaseBill[]
+}
+
+model Worker {
+  id               String   @id @default(cuid())
+  companyId        String
+  company          Company  @relation(fields: [companyId], references: [id])
+  empCode          String   @unique
+  fullName         String
+  phone            String
+  emergencyPhone   String?
+  roleType         String   @default("OPERATOR") // OPERATOR | HELPER | FOREMAN | SITE_SUPERVISOR
+  skills           String   @default("Core Cutting")
+  baseShiftWage    Float    @default(850)
+  ot15Multiplier   Float    @default(1.5)
+  ot20Multiplier   Float    @default(2.0)
+  dailyBhatta      Float    @default(150)
+  aadhaarNo        String?
+  pan              String?
+  licenseNo        String?
+  licenseExpiry    String?
+  bankAccount      String?
+  ifsc             String?
+  upiId            String?
+  onboardingStatus String   @default("ACTIVE") // PENDING_KYC | VERIFIED | ACTIVE | INACTIVE
+  joinedAt         String?
+  notes            String?
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  schedules    DailyScheduleEntry[]
+  workDone     DailyWorkDone[]
+  advances     WorkerAdvance[]
+  submissions  OperatorInputSubmission[]
+}
+
+model Machine {
+  id            String   @id @default(cuid())
+  companyId     String
+  company       Company  @relation(fields: [companyId], references: [id])
+  assetCode     String   @unique
+  name          String
+  type          String   // Core Cutting Machine | Hilti Gun | Breaker | Wire Saw | Hand Cutter | Compressor
+  serialNo      String?
+  ownership     String   @default("OWNED") // OWNED | HIRED
+  currentStatus String   @default("OFFICE") // OFFICE | AT_SITE | REPAIRING
+  currentSiteId String?
+  hourlyCost    Float    @default(250)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  fleetLogs MachineFleetLog[]
+  repairs   RepairingUtilization[]
+}
+
+model OperatorInputSubmission {
+  id              String   @id @default(cuid())
+  companyId       String
+  workerId        String
+  worker          Worker   @relation(fields: [workerId], references: [id])
+  siteId          String
+  workOrderId     String?
+  date            String
+  loginTime       String
+  logoutTime      String?
+  loginGpsLatLng  String?
+  logoutGpsLatLng String?
+  loginAddress    String?
+  photoDataUrl    String?
+  workType        String   @default("Core Cutting")
+  notes           String?
+  approvalStatus  String   @default("PENDING") // PENDING | APPROVED | REJECTED
+  approvedById    String?
+  approvedByName  String?
+  approvedAt      DateTime?
+  createdAt       DateTime @default(now())
+}
+
+model DailyScheduleEntry {
+  id                 String   @id @default(cuid())
+  companyId          String
+  date               String
+  workerId           String
+  worker             Worker   @relation(fields: [workerId], references: [id])
+  siteId             String
+  site               Site     @relation(fields: [siteId], references: [id])
+  workOrderId        String?
+  workOrder          WorkOrder? @relation(fields: [workOrderId], references: [id])
+  shiftSlot          String   @default("SHIFT_1") // SHIFT_1 | SHIFT_2 | OT_OTHER_SITE
+  attendance         String   @default("PRESENT") // PRESENT | HALF_DAY | ABSENT
+  startTime          String   @default("09:00")
+  endTime            String   @default("18:00")
+  shiftFactor        Float    @default(1.0) // 1.0 (9-6), 1.5 (till 9PM), 2.0 (till 12AM), 0.5 (half), 0 (absent)
+  typeOfWork         String   @default("Core Cutting")
+  workFormatJson     String   @default("{}")
+  additionalCost     Float    @default(0)
+  workStatus         String   @default("WORK_STARTED")
+  logisticsStatus    String   @default("SEND_TO_SITE")
+  challanJmrRef      String?
+  remarks            String?
+  sourceSubmissionId String?
+  createdById        String?
+  updatedById        String?
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  @@index([companyId, date])
+}
+
+model DailyWorkDone {
+  id                  String   @id @default(cuid())
+  companyId           String
+  scheduleEntryId     String?
+  date                String
+  siteId              String
+  site                Site     @relation(fields: [siteId], references: [id])
+  workOrderId         String?
+  operatorId          String
+  operator            Worker   @relation(fields: [operatorId], references: [id])
+  pairedHelperIdsJson String   @default("[]")
+  typeOfWork          String
+  workDetailsJson     String   @default("{}")
+  quantityDone        Float    @default(0)
+  unit                String   @default("NOS")
+  rateApplied         Float    @default(0)
+  computedRevenue     Float    @default(0)
+  machineId           String?
+  challanJmrNo        String?
+  remarks             String?
+  isSavedToSummary    Boolean  @default(false) // false = Pending Queue; true = moved to Work Done Summary by Date
+  savedAt             DateTime?
+  savedById           String?
+  savedByName         String?
+  createdAt           DateTime @default(now())
+
+  @@index([companyId, date, isSavedToSummary])
+}
+
+model WorkerAdvance {
+  id             String   @id @default(cuid())
+  companyId      String
+  workerId       String
+  worker         Worker   @relation(fields: [workerId], references: [id])
+  siteId         String?
+  date           String
+  amount         Float
+  paymentMode    String   @default("CASH") // CASH | UPI | BANK_TRANSFER
+  reason         String?
+  approvalStatus String   @default("PENDING_ADMIN") // PENDING_ADMIN | APPROVED | REJECTED
+  paidStatus     String   @default("UNPAID") // UNPAID | PAID
+  paymentRef     String?
+  approvedById   String?
+  approvedAt     DateTime?
+  recordedById   String?
+  createdAt      DateTime @default(now())
+
+  @@index([companyId, date])
+}
+
+model Quotation {
+  id             String   @id @default(cuid())
+  companyId      String
+  company        Company  @relation(fields: [companyId], references: [id])
+  clientId       String
+  client         Client   @relation(fields: [clientId], references: [id])
+  siteId         String?
+  quoteNo        String   @unique
+  quoteDate      String
+  title          String
+  itemsJson      String   @default("[]")
+  totalAmount    Float    @default(0)
+  currentVersion Int      @default(1)
+  status         String   @default("DRAFT") // DRAFT | SENT | APPROVED | REVISED
+  createdById    String?
+  updatedById    String?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+}
+
+model WorkOrder {
+  id             String   @id @default(cuid())
+  companyId      String
+  company        Company  @relation(fields: [companyId], references: [id])
+  clientId       String
+  client         Client   @relation(fields: [clientId], references: [id])
+  siteId         String
+  site           Site     @relation(fields: [siteId], references: [id])
+  quotationId    String?
+  woNo           String   @unique
+  woDate         String
+  title          String
+  itemsJson      String   @default("[]")
+  currentVersion Int      @default(1)
+  contractValue  Float    @default(0)
+  status         String   @default("APPROVED") // RECEIVED | APPROVED | AMENDED | COMPLETED
+  createdById    String?
+  updatedById    String?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  schedules       DailyScheduleEntry[]
+  variationSheets VariationSheet[]
+}
+
+model VariationSheet {
+  id               String    @id @default(cuid())
+  companyId        String
+  workOrderId      String
+  workOrder        WorkOrder @relation(fields: [workOrderId], references: [id])
+  variationNo      String    @unique
+  date             String
+  reason           String
+  itemsJson        String    @default("[]")
+  netDeltaAmount   Float     @default(0)
+  createdVersionNo Int       @default(2)
+  approvedById     String?
+  createdById      String?
+  createdAt        DateTime  @default(now())
+}
+
+model EscalationRecord {
+  id               String   @id @default(cuid())
+  companyId        String
+  siteId           String
+  workOrderId      String?
+  type             String   @default("CHALLAN") // CHALLAN | WO_AMENDMENT | SITE_ESCALATION
+  challanRef       String?
+  variationSheetId String?
+  date             String
+  description      String
+  escalatedAmount  Float    @default(0)
+  status           String   @default("OPEN") // OPEN | APPROVED | BILLED
+  loggedById       String?
+  createdAt        DateTime @default(now())
+}
+
+model Product {
+  id           String   @id @default(cuid())
+  companyId    String
+  company      Company  @relation(fields: [companyId], references: [id])
+  sku          String   @unique
+  name         String
+  category     String   @default("A_TO_Z") // DIAMOND_SEGMENTS | RE500_CHEMICAL | CORE_BITS | REPAIR_SPARES | MACHINE_TOOLS_TACKLES | WIRE | A_TO_Z
+  unit         String   @default("NOS")
+  currentStock Float    @default(0)
+  reorderLevel Float    @default(5)
+  avgCost      Float    @default(0)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  movements StockMovement[]
+}
+
+model PurchaseBill {
+  id              String   @id @default(cuid())
+  companyId       String
+  company         Company  @relation(fields: [companyId], references: [id])
+  vendorId        String
+  vendor          Vendor   @relation(fields: [vendorId], references: [id])
+  billNo          String
+  billDate        String
+  dueDate         String   // billDate + 45 days countdown
+  category        String   @default("REPAIR_SPARES")
+  itemsJson       String   @default("[]")
+  taxableAmount   Float    @default(0)
+  gstAmount       Float    @default(0)
+  totalAmount     Float    @default(0)
+  paidAmount      Float    @default(0)
+  approvalStatus  String   @default("PENDING_ADMIN") // PENDING_ADMIN | APPROVED | REJECTED
+  reconcileStatus String   @default("UNPAID") // UNPAID | PARTIAL | RECONCILED
+  approvedById    String?
+  approvedAt      DateTime?
+  paymentRef      String?
+  paidDate        String?
+  createdById     String?
+  createdAt       DateTime @default(now())
+}
+
+model StockMovement {
+  id             String   @id @default(cuid())
+  companyId      String
+  productId      String
+  product        Product  @relation(fields: [productId], references: [id])
+  siteId         String?
+  machineId      String?
+  challanId      String?
+  purchaseBillId String?
+  repairId       String?
+  date           String
+  direction      String   // INWARD | OUTWARD
+  qty            Float
+  unitCost       Float    @default(0)
+  remarks        String?
+  createdById    String?
+  createdAt      DateTime @default(now())
+}
+
+model MachineFleetLog {
+  id              String   @id @default(cuid())
+  companyId       String
+  machineId       String
+  machine         Machine  @relation(fields: [machineId], references: [id])
+  date            String
+  logisticsAction String
+  fromLocation    String?
+  toLocation      String?
+  operatorId      String?
+  challanId       String?
+  remarks         String?
+  createdById     String?
+  createdAt       DateTime @default(now())
+}
+
+model RepairingUtilization {
+  id               String   @id @default(cuid())
+  companyId        String
+  machineId        String
+  machine          Machine  @relation(fields: [machineId], references: [id])
+  siteId           String?
+  date             String
+  issueDescription String
+  vendorOrInternal String   @default("INTERNAL")
+  sparePartsJson   String   @default("[]")
+  sparesCost       Float    @default(0)
+  laborCharge      Float    @default(0)
+  totalRepairCost  Float    @default(0)
+  loggedById       String?
+  createdAt        DateTime @default(now())
+}
+
+model DeliveryChallan {
+  id             String   @id @default(cuid())
+  companyId      String
+  company        Company  @relation(fields: [companyId], references: [id])
+  dcNo           String   @unique
+  date           String
+  siteId         String?
+  site           Site?    @relation(fields: [siteId], references: [id])
+  vendorId       String?
+  direction      String   @default("OUTWARD_TO_SITE")
+  itemsJson      String   @default("[]")
+  machineIdsJson String   @default("[]")
+  operatorId     String?
+  remarks        String?
+  status         String   @default("OPEN") // OPEN | DELIVERED | RETURNED
+  createdById    String?
+  createdAt      DateTime @default(now())
+}
+
+model BillingDocument {
+  id                  String   @id @default(cuid())
+  companyId           String
+  company             Company  @relation(fields: [companyId], references: [id])
+  clientId            String
+  client              Client   @relation(fields: [clientId], references: [id])
+  siteId              String
+  site                Site     @relation(fields: [siteId], references: [id])
+  workOrderId         String?
+  docCategory         String   // GST_INVOICE | WITHOUT_GST | RA_BILL | BOQ_BILL | TA_BILL | PI | TI | CN | DN
+  docNo               String   @unique
+  docDate             String
+  dueDate             String
+  currentVersion      Int      @default(1)
+  linkedInvoiceId     String?  // Mandatory when docCategory == CN
+  itemsJson           String   @default("[]")
+  taxableSubtotal     Float    @default(0)
+  cgst                Float    @default(0)
+  sgst                Float    @default(0)
+  igst                Float    @default(0)
+  grossTotal          Float    @default(0)
+  cnAppliedDeduction  Float    @default(0)
+  netEffectiveValue   Float    @default(0)
+  tdsPercent          Float    @default(2.0)
+  tdsDeducted         Float    @default(0)
+  retentionPercent    Float    @default(5.0)
+  retentionHeld       Float    @default(0)
+  amountCollected     Float    @default(0)
+  balanceOutstanding  Float    @default(0)
+  status              String   @default("ISSUED") // DRAFT | ISSUED | PARTIALLY_PAID | PAID | ADJUSTED_BY_CN | CANCELLED
+  notes               String?
+  createdById         String?
+  updatedById         String?
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+
+  cashReceipts   CashReceipt[]
+  chequeReceipts ChequeReceipt[]
+}
+
+model CashReceipt {
+  id                String          @id @default(cuid())
+  companyId         String
+  clientId          String
+  billingDocumentId String
+  billingDocument   BillingDocument @relation(fields: [billingDocumentId], references: [id])
+  receiptNo         String          @unique
+  date              String
+  amount            Float
+  receivedBy        String?
+  reconciled        Boolean         @default(true)
+  remarks           String?
+  createdById       String?
+  createdAt         DateTime        @default(now())
+}
+
+model ChequeReceipt {
+  id                String          @id @default(cuid())
+  companyId         String
+  clientId          String
+  billingDocumentId String
+  billingDocument   BillingDocument @relation(fields: [billingDocumentId], references: [id])
+  chequeNo          String
+  bankName          String
+  chequeDate        String
+  amount            Float
+  claimStatus       String          @default("RECEIVED") // RECEIVED | DEPOSITED | CLAIMED_CLEARED | BOUNCED
+  clearedDate       String?
+  reconciled        Boolean         @default(false)
+  remarks           String?
+  createdById       String?
+  createdAt         DateTime        @default(now())
+}
+
+model PettyCashEntry {
+  id             String   @id @default(cuid())
+  companyId      String
+  userId         String
+  user           User     @relation(fields: [userId], references: [id])
+  siteId         String?
+  date           String
+  type           String   @default("EXPENSE") // ALLOCATED | EXPENSE | SUSPENSE
+  category       String   @default("SITE_EXPENSE")
+  amount         Float
+  description    String
+  approvalStatus String   @default("PENDING_ADMIN") // PENDING_ADMIN | APPROVED | REJECTED
+  paidStatus     String   @default("UNPAID") // UNPAID | PAID
+  paymentRef     String?
+  reconciled     Boolean  @default(false)
+  approvedById   String?
+  createdAt      DateTime @default(now())
+}
+
+model PayableRequest {
+  id                   String   @id @default(cuid())
+  companyId            String
+  company              Company  @relation(fields: [companyId], references: [id])
+  payableType          String   // UTILITY_BILL | SALARY_ADVANCE | MATERIAL_PURCHASE | PETTY_SUSPENSE
+  referenceId          String?
+  referenceNo          String?
+  partyName            String
+  siteId               String?
+  amount               Float
+  dueDate              String?
+  description          String
+  approvalStatus       String   @default("PENDING_ADMIN") // PENDING_ADMIN | APPROVED | REJECTED
+  approvedById         String?
+  approvedByName       String?
+  approvedAt           DateTime?
+  paymentStatus        String   @default("LOCKED_UNTIL_APPROVED") // LOCKED_UNTIL_APPROVED | READY_TO_PAY | PAID
+  paymentMode          String?
+  paymentRef           String?
+  paidDate             String?
+  paymentSharedDetails String?
+  createdById          String?
+  createdAt            DateTime @default(now())
+}
+
+model EstimationSheet {
+  id            String   @id @default(cuid())
+  companyId     String
+  siteId        String?
+  clientId      String?
+  type          String   // DIAMOND_SEGMENTS | RE500_CONSUMPTION | SERVICES_CALC | THREE_MONTH_RUNNING
+  title         String
+  inputsJson    String   @default("{}")
+  calculatedQty Float    @default(0)
+  estimatedCost Float    @default(0)
+  quotedRevenue Float    @default(0)
+  createdById   String?
+  createdAt     DateTime @default(now())
+}
